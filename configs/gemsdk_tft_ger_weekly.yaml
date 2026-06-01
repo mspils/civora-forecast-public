@@ -1,0 +1,82 @@
+# GER only, weekly (native), TemporalFusionTransformer.
+# gems-ger data is already sampled weekly on Mondays, so no resampling is
+# needed. Real-forecast mode uses a mixed split: train uses shift-mode
+# (so per-well scalers see the full pre-2013 range) and val/test use
+# real per-(R, m) ECMWF forecasts restricted to Monday issuances.
+#
+#   python gemsdk_main.py --yaml configs/gemsdk_tft_ger_weekly.yaml
+defaults:
+  model_id: gemsdk_tft_ger_weekly
+  model: TemporalFusionTransformer
+
+  seq_len: 31
+  label_len: 8
+  itr: 1
+  log_dir: logs/gemsdk_tft/ger_weekly
+
+  num_workers: 10
+  train_epochs: 50
+  batch_size: 32
+  patience: 3
+  learning_rate: 0.0001
+  loss: MSE
+  lradj: cosine
+
+  data: GEMSDK
+  root_path: dataset/GEMS-GER_data
+  data_path: dynamic
+  target: GWL
+  date_col: date
+  features: MS
+  freq: W
+  diff: false
+
+  # GER data is weekly-on-Mondays already; the W-MON resample is a no-op
+  # but keeps the forecast variant happy (it requires a Monday anchor).
+  resample: W
+  ext_forecast_length: 31
+  forecast_dir: dataset/denmark_data/ecmwf_forecast
+
+  train_ratio: 0.7
+  val_ratio: 0.2
+
+  decomp_type: series_decomp
+  checkpoints: ./checkpoints/
+
+  des: Exp
+  task_name: long_term_forecast
+
+  expand: 2
+  d_conv: 4
+  top_k: 5
+  num_kernels: 6
+  d_model: 64
+  n_heads: 8
+  e_layers: 2
+  d_layers: 1
+  d_ff: 256
+  moving_avg: 13
+  factor: 3
+  distil: true
+  dropout: 0.1
+  embed: timeF
+  activation: gelu
+  channel_independence: 1
+  decomp_method: moving_avg
+  use_norm: 1
+  down_sampling_layers: 0
+  down_sampling_window: 1
+  down_sampling_method: avg
+  seg_len: 16
+  p_hidden_dims:
+    - 128
+    - 128
+  p_hidden_layers: 2
+  augmentation_ratio: 0
+
+combinations:
+  - pred_len:
+      - 31
+    dataset_mode:
+      - ger
+      - ger_forecast
