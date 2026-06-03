@@ -35,7 +35,7 @@ load_dotenv(".env")
 
 logger = logging.getLogger(__name__)
 
-_DEFAULT_CONFIG = Path(__file__).parent / "era5_config.yaml"
+_DEFAULT_CONFIG = Path(__file__).parent.parent / "configs" / "era5_config.yaml"
 
 # ---------------------------------------------------------------------------
 # Variable lists and statistic mapping

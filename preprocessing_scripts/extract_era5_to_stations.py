@@ -18,7 +18,8 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 
-STATIC_CSV  = Path("dataset/denmark_data/static/watsonc_locations.csv")
+#STATIC_CSV  = Path("dataset/denmark_data/static/watsonc_locations.csv")
+STATIC_CSV  = Path("dataset/denmark_data/static/static_features_dk.csv")
 ERA5_DIR    = Path("dataset/denmark_data/era5_dk")
 GWL_DIR     = Path("dataset/denmark_data/dynamic_groundwater")
 DYN_DIR     = Path("dataset/denmark_data/dynamic")
@@ -66,9 +67,9 @@ def sample_at_point(da: xr.DataArray, lon: float, lat: float, col: str) -> pd.Da
 # Main
 # ---------------------------------------------------------------------------
 def main():
-    df_static = pd.read_csv(STATIC_CSV)
+    df_static = pd.read_csv(STATIC_CSV,index_col=0)
     # One row per ts_id (take first occurrence for lon/lat)
-    df_locs = df_static[["ts_id", "lon", "lat"]].drop_duplicates(subset="ts_id").reset_index(drop=True)
+    df_locs = df_static[["ts_id", "lon", "lat"]]#.drop_duplicates(subset="ts_id").reset_index(drop=True)
 
     print(f"Loading ERA5 files from {ERA5_DIR} ...")
     era5 = load_era5(ERA5_DIR)

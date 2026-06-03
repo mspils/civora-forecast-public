@@ -276,7 +276,7 @@ class WatsonCAPI:
 
         Returns *df_locs* filtered to locations that have a valid CSV on disk.
         """
-        from tqdm import tqdm
+
 
         dynamic_dir = Path(dynamic_dir)
         dynamic_dir.mkdir(parents=True, exist_ok=True)
@@ -579,6 +579,7 @@ def add_corine_features(
 
     Added columns: CLC_90, CLC_00, CLC_06, CLC_12, CLC_18
     """
+    _NODATA = -128
     df = df.copy()
     transformer = Transformer.from_crs("EPSG:4326", "EPSG:3035", always_xy=True)
     x, y = transformer.transform(df["lon"].values, df["lat"].values)
@@ -586,8 +587,15 @@ def add_corine_features(
     corine_dir = Path(output_root) / "corine"
     for folder, filename, col in raster_columns:
         with rasterio.open(corine_dir / folder / "DATA" / filename) as src:
-            df[col] = np.array(list(src.sample(coords_3035))).ravel()
+            sampled = np.array(list(src.sample(coords_3035))).ravel()
+            bad = sampled == _NODATA
+            for i in np.where(bad)[0]:
+                sampled[i] = _nearest_valid(
+                    src, x[i], y[i], nodata=_NODATA
+                )
+            df[col] = sampled
     return df
+
 
 
 # ---------------------------------------------------------------------------
@@ -606,13 +614,25 @@ def add_recharge_feature(
 
     Added column: GWN1000_GR
     """
+    _NODATA = 0
     df = df.copy()
     transformer = Transformer.from_crs("EPSG:4326", "EPSG:3035", always_xy=True)
     x, y = transformer.transform(df["lon"].values, df["lat"].values)
     path = Path(output_root) / "groundwater_recharge" / filename
     with rasterio.open(path, masked=True) as src:
-        df["GWN1000_GR"] = np.array(list(src.sample(list(zip(x, y)))))[:, 0]
+        sampled = np.array(list(src.sample(list(zip(x, y)))))[:, 0]#.ravel()
+        bad = sampled == _NODATA
+        for i in np.where(bad)[0]:
+            sampled[i] = _nearest_valid(
+                src, x[i], y[i], nodata=_NODATA
+            )
+        df["GWN1000_GR"] = sampled
+
+        #df["GWN1000_GR"] = np.array(list(src.sample(list(zip(x, y)))))[:, 0]
     return df
+
+
+
 
 
 # ---------------------------------------------------------------------------
@@ -726,7 +746,7 @@ def _merge_by_levelpath(rivers_gdf: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
         u = unary_union(grp.geometry)
         geom = linemerge(u) if u.geom_type != "LineString" else u
         rows.append({"levelpath_id": lid, "geometry": geom})
-    return gpd.GeoDataFrame(rows, crs=CRS)
+    return gpd.GeoDataFrame(rows, crs=_CRS)
 
 
 def _remove_flow_splits(rivers_gdf: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
@@ -838,6 +858,7 @@ def main(
         force_overwrite=force_overwrite_dynamic,
         download=download_dynamic,
     )
+    df_locs = df_locs[df_locs["lat"] < 58] #Filter out stations in norway
 
     # ── Load or initialise static DataFrame ──────────────────────────────
     static_path = output_root / "static" / STATIC_CACHE_FILENAME
@@ -845,6 +866,7 @@ def main(
         df = load_static(output_root)
     else:
         df = df_locs[["lon", "lat", "ts_id", "loc_id"]].copy()
+    df = df[df["lat"] < 58] #Filter out stations in norway
 
     def _needs(*cols: str) -> bool:
         """True if any column is missing from df (or force_overwrite is set)."""

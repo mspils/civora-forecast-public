@@ -9,7 +9,7 @@ from lightning.pytorch.loggers import TensorBoardLogger
 from torch.utils.data import Dataset
 from tqdm import tqdm
 
-from dataset import Dataset_GEMS, Dataset_GEMS_Combined, Dataset_GEMS_Forecast
+from dataset import Dataset_GEMS, Dataset_GEMS_Combined, Dataset_GEMS_Forecast, random_holdout_wells
 from forecastlib.data_provider.data_module import CustomDataModule
 from forecastlib.models.LightningWrapper import CustomLightningModule, UncertaintyLightningModule
 from forecastlib.utils.callbacks import GemsGerCallback
@@ -24,52 +24,80 @@ PREFERED_GPU = 2
 # kwargs (file pattern, static schema, evap/precip column names, coordinate
 # handling) that distinguish gems-dk from gems-ger.
 # ---------------------------------------------------------------------------
-# gems-dk columns ending in "_sum" are accumulated (precip / evap / runoff /
-# snow); "_mean" columns and the GWL target are means.
-_DK_ACCUMULATED = [
-    "evaporation_sum",
-    "potential_evaporation_sum",
-    "runoff_sum",
-    "snowfall_sum",
-    "snowmelt_sum",
-    "sub_surface_runoff_sum",
-    "surface_runoff_sum",
-    "total_precipitation_sum",
-]
+# Canonical dynamic-column names used internally after the per-source
+# rename. DK and GER ship the same physical quantities under different
+# header names; mapping both into a common vocabulary lets the same
+# `dynamic_cols` list / model architecture work on either source.
+#
+# (Canonical names roughly follow CF / CMIP6 short names: tas/tasmax/
+# tasmin for temperature, pr for precipitation, hurs for relative
+# humidity, sf/sm/sdwe for snowfall/melt/depth, sro/ssro for runoff.)
+_DK_RENAME = {
+    "2m_temperature_max":               "tasmax",
+    "2m_temperature_mean":              "tas",
+    "2m_temperature_min":               "tasmin",
+    "total_precipitation_sum":          "pr",
+    "relative_humidity_mean":           "hurs",
+    "evaporation_sum":                  "evap_act",   # ERA5 'e' = actual evap
+    "potential_evaporation_sum":        "evap_pot",
+    "volumetric_soil_water_layer_1_mean": "soil_moist",
+    "soil_temperature_level_1_mean":    "soil_temp",
+    "snowfall_sum":                     "sf",
+    "snowmelt_sum":                     "sm",
+    "snow_depth_mean":                  "sdwe",
+    "runoff_sum":                       "sro",
+    "sub_surface_runoff_sum":           "ssro",
+    # DK-only: surface_runoff_sum (no GER counterpart, leave un-renamed).
+}
 
-# gems-ger: weekly-aggregation flags from the source data dictionary
-# (HYRAS/DWD/ERA5-Land). Categories marked "sum" in the table.
-_GER_ACCUMULATED = [
-    "HYRAS_pr",
-    "DWD_evapo_p",
-    "DWD_evapo_r",
-    "DWD_evapo_fao",
-    "ERA5_sm",
-    "ERA5_sf",
-    "ERA5_ssro",
-    "ERA5_sro",
+_GER_RENAME = {
+    "HYRAS_tasmax":      "tasmax",
+    "HYRAS_tas":         "tas",
+    "HYRAS_tasmin":      "tasmin",
+    "HYRAS_pr":          "pr",
+    "HYRAS_hurs":        "hurs",
+    "DWD_evapo_r":       "evap_act",
+    "DWD_evapo_p":       "evap_pot",
+    "DWD_evapo_fao":     "evap_ref",   # GER-only (FAO reference evap)
+    "DWD_soil_moist":    "soil_moist",
+    "DWD_soil_temp5cm":  "soil_temp",
+    "ERA5_sm":           "sm",
+    "ERA5_sf":           "sf",
+    "ERA5_sdwe":         "sdwe",
+    "ERA5_sro":          "sro",
+    "ERA5_ssro":         "ssro",
+}
+
+# Accumulated (= sum when resampling) canonical columns. evap_ref is in
+# the list too even though it's only present in GER; it's silently
+# ignored on the DK side.
+_ACCUMULATED_CANONICAL = [
+    "pr", "evap_act", "evap_pot", "evap_ref",
+    "sf", "sm", "sro", "ssro",
 ]
 
 _DK_KW = dict(
     static_filename="static/static_features_dk.csv",
     static_id_col="ts_id", id_prefix="DK_",
     file_pattern="DK_*.csv",
-    evap_col="evaporation_sum",
-    precip_col="total_precipitation_sum",
+    rename=_DK_RENAME,
+    evap_col="evap_act",         # canonical names (post-rename)
+    precip_col="pr",
     coord_cols=("lon", "lat"),
     coord_crs="EPSG:4326",
-    accumulated_cols=_DK_ACCUMULATED,
+    accumulated_cols=_ACCUMULATED_CANONICAL,
 )
 
 _GER_KW = dict(
     static_filename="static/static_features_MW_1toMW_3207.csv",
     static_id_col="MW_ID", id_prefix="MW_",
     file_pattern="MW_*.csv",
-    evap_col="DWD_evapo_p",
-    precip_col="HYRAS_pr",
+    rename=_GER_RENAME,
+    evap_col="evap_act",         # canonical (= GER DWD_evapo_r)
+    precip_col="pr",             # canonical (= GER HYRAS_pr)
     coord_cols=("Easting (EPSG:3035)", "Northing (EPSG:3035)"),
     coord_crs="EPSG:3035",
-    accumulated_cols=_GER_ACCUMULATED,
+    accumulated_cols=_ACCUMULATED_CANONICAL,
 )
 
 
@@ -90,6 +118,9 @@ def _shared_kwargs(args, source_dynamic_cols_attr=None):
     wells = getattr(args, "wells", None)
     if wells is not None:
         extra["wells"] = wells
+    min_length = getattr(args, "min_length", None)
+    if min_length is not None:
+        extra["min_length"] = min_length
     return extra
 
 
@@ -146,64 +177,75 @@ class _Dataset_GEMS_GER_Forecast:
         return _Dataset_GEMS_GER_Forecast_Pure(*a, args=args, flag=flag, **kw)
 
 
-class _Dataset_GEMS_DK_GER(Dataset):
-    """Build DK + GER sub-datasets and concatenate them.
+def _build_combined_sources(args):
+    """Construct the (DK, GER) source-config dicts for Dataset_GEMS_Combined.
 
-    Yaml supplies ``gems_dk_root`` / ``gems_dk_data`` and ``gems_ger_root``
-    / ``gems_ger_data`` (the standard ``root_path``/``data_path`` keys are
-    ignored in this mode). To keep the sub-datasets shape-compatible, set
-    ``dynamic_cols_dk`` and ``dynamic_cols_ger`` in yaml to lists of the
-    same length.
-
-    ``_dk_cls`` / ``_ger_cls`` let subclasses swap in forecast-aware
-    sub-dataset factories (see :class:`_Dataset_GEMS_DK_GER_Forecast`).
+    Roots/data paths come from yaml (``gems_dk_root`` / ``gems_ger_root`` /
+    ``gems_dk_data`` / ``gems_ger_data``). The fixed per-source schema
+    (file pattern, evap/precip col names, coord CRS, accumulated cols)
+    comes from the ``_DK_KW`` / ``_GER_KW`` bundles defined above. Per-
+    source ``dynamic_cols`` come from ``dynamic_cols_dk`` / ``dynamic_cols_ger``
+    on yaml; both must give the same final column count so seq_x has a
+    uniform width across batches.
     """
-    _dk_cls = _Dataset_GEMS_DK
-    _ger_cls = _Dataset_GEMS_GER
+    dk_root = getattr(args, "gems_dk_root", "dataset/denmark_data")
+    ger_root = getattr(args, "gems_ger_root", "dataset/GEMS-GER_data")
+    dk_data = getattr(args, "gems_dk_data", "dynamic")
+    ger_data = getattr(args, "gems_ger_data", "dynamic")
 
-    def __init__(self, args, root_path=None, data_path=None, **kw):
-        dk_root = getattr(args, "gems_dk_root", "dataset/denmark_data")
-        ger_root = getattr(args, "gems_ger_root", "dataset/GEMS-GER_data")
-        dk_data = getattr(args, "gems_dk_data", "dynamic")
-        ger_data = getattr(args, "gems_ger_data", "dynamic")
-
-        ds_dk = self._dk_cls(args=args, root_path=dk_root, data_path=dk_data, **kw)
-        ds_ger = self._ger_cls(args=args, root_path=ger_root, data_path=ger_data, **kw)
-        self._impl = Dataset_GEMS_Combined(ds_dk, ds_ger)
-
-        self.scaler = self._impl.scaler
-        self.seq_len = self._impl.seq_len
-        self.label_len = self._impl.label_len
-        self.pred_len = self._impl.pred_len
-
-    @property
-    def data_x_raw(self):
-        return self._impl.data_x_raw
-
-    def __len__(self):
-        return len(self._impl)
-
-    def __getitem__(self, index):
-        return self._impl[index]
-
-    def inverse_transform(self, data):
-        return data
-
-    def get_pred_index(self):
-        return []
+    dk_src = dict(_DK_KW, root_path=dk_root, data_path=dk_data,
+                  dynamic_cols=getattr(args, "dynamic_cols_dk", None))
+    ger_src = dict(_GER_KW, root_path=ger_root, data_path=ger_data,
+                   dynamic_cols=getattr(args, "dynamic_cols_ger", None))
+    return [dk_src, ger_src]
 
 
-class _Dataset_GEMS_DK_GER_Forecast(_Dataset_GEMS_DK_GER):
-    """Combined DK + GER with real ECMWF forecasts on val/test.
+def _shared_combined_kwargs(args):
+    """Globally-shared kwargs (resample, ext_forecast_length, wells) routed
+    via the args object to the joint dataset constructor."""
+    extra = dict(ext_forecast_length=getattr(args, "ext_forecast_length", 7))
+    resample = getattr(args, "resample", None)
+    if resample is not None:
+        extra["resample"] = resample
+    wells = getattr(args, "wells", None)
+    if wells is not None:
+        extra["wells"] = wells
+    min_length = getattr(args, "min_length", None)
+    if min_length is not None:
+        extra["min_length"] = min_length
+    return extra
 
-    Train: shift-mode (DK + GER), so per-well scalers are fit on the full
-    chronological range (GER pre-2013 included). Val/test: per-(R, m)
-    real forecasts on both halves, restricted to issuance-aligned windows
-    (Mondays only in weekly mode). The dispatcher classes for each source
-    already select the right sub-class per ``flag``.
+
+class _Dataset_GEMS_DK_GER:
+    """Joint DK + GER training (no real forecasts). Categorical encoders
+    and the static scaler are fit on the union of both sources."""
+
+    def __new__(cls, *, args, **kw):
+        sources = _build_combined_sources(args)
+        return Dataset_GEMS_Combined(
+            args, sources=sources, **{**_shared_combined_kwargs(args), **kw}
+        )
+
+
+class _Dataset_GEMS_DK_GER_Forecast:
+    """Joint DK + GER with real ECMWF forecasts on val/test only.
+
+    Train uses shift-mode (so GER's pre-2013 history still contributes to
+    scaler fitting and to the trained model); val/test use real per-(R, m)
+    forecasts. Categorical encoders / static scaler are fit jointly in
+    both halves.
     """
-    _dk_cls = _Dataset_GEMS_DK_Forecast
-    _ger_cls = _Dataset_GEMS_GER_Forecast
+
+    def __new__(cls, *, args, flag, **kw):
+        sources = _build_combined_sources(args)
+        shared = _shared_combined_kwargs(args)
+        if flag == "train":
+            return Dataset_GEMS_Combined(args, sources=sources, flag=flag, **{**shared, **kw})
+        forecast_dir = getattr(args, "forecast_dir", "dataset/denmark_data/ecmwf_forecast")
+        return Dataset_GEMS_Forecast(
+            args, sources=sources, forecast_dir=forecast_dir, flag=flag,
+            **{**shared, **kw},
+        )
 
 
 _DATASET_MODES = {
@@ -214,6 +256,41 @@ _DATASET_MODES = {
     "combined": _Dataset_GEMS_DK_GER,
     "combined_forecast": _Dataset_GEMS_DK_GER_Forecast,
 }
+
+
+def _make_real_forecast_factory(synth_mode: str, dataset_modes: dict):
+    """Build the ``real_forecast_factory`` argument for GemsGerCallback.
+
+    Looks up the shift-mode -> real-ECMWF-forecast pairing for the current
+    training run. Returns a callable that takes the (post-infer_args) args
+    object and constructs a flag='test' instance of the real-forecast
+    dataset, or ``None`` if the current run is already a forecast-mode
+    one (then the callback's real-forecast pass is a no-op).
+    """
+    real_mode = GemsGerCallback.SHIFT_TO_REAL.get(synth_mode)
+    if real_mode is None:
+        return None
+    cls = dataset_modes.get(real_mode)
+    if cls is None:
+        return None
+
+    def factory(args):
+        try:
+            return cls(
+                args=args,
+                root_path=getattr(args, "root_path", None),
+                data_path=getattr(args, "data_path", None),
+                size=[args.seq_len, args.label_len, args.pred_len],
+                features=args.features,
+                target=args.target,
+                timeenc=args.timeenc,
+                freq=args.freq,
+                flag="test",
+            )
+        except Exception as e:  # noqa: BLE001
+            print(f"[real-forecast eval] failed to build {real_mode!r} test set: {e!r}")
+            return None
+    return factory
 
 
 def parse_args():
@@ -268,8 +345,24 @@ def main():
             callbacks = [
                 ModelCheckpoint(save_top_k=1, monitor=MONITOR, save_weights_only=True),
                 EarlyStopping(monitor=MONITOR, mode="min", patience=config["patience"]),
-                GemsGerCallback(),
+                # GemsGerCallback writes per-location test metrics under
+                # ``test_<metric>_<ts_id>``. With ``real_forecast_factory``
+                # set, it also runs the real-forecast counterpart and logs
+                # ``realfc_test_<metric>[_<ts_id>]`` so models trained on
+                # shift-mode synthetic forecasts can be compared 1:1 with
+                # their real-forecast performance.
+                GemsGerCallback(
+                    real_forecast_factory=_make_real_forecast_factory(mode, _DATASET_MODES),
+                ),
             ]
+
+            dk_h  = random_holdout_wells("static/static_features_dk.csv",
+                             fraction=0.1, root_path="dataset/denmark_data")
+            #ger_h = random_holdout_wells("static/static_features_MW_1toMW_3207.csv",
+            #                 fraction=0.05,
+            #                 static_id_col="MW_ID", id_prefix="MW_",
+            #                 root_path="dataset/GEMS-GER_data")
+            config["holdout_wells"] = dk_h
 
             data_module = CustomDataModule(config)
             data_module.setup(stage="fit")
