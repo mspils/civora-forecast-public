@@ -130,242 +130,6 @@ def random_holdout_wells(
     chosen = rng.choice(np.asarray(ids), size=n, replace=False)
     return sorted(chosen.tolist())
 
-class Dataset_GEMSDK(Dataset):
-    def __init__(
-        self,
-        args,
-        root_path,
-        data_path,
-        flag="train",
-        size=(144, 48, 48),
-        features="MS",
-        target="GWL",
-        timeenc=0,
-        freq="D",
-    ) -> None:
-        # size [seq_len, label_len, pred_len]
-        self.args = args
-        if size is None:
-            self.seq_len = 144
-            self.label_len = 48
-            self.pred_len = 48
-        else:
-            self.seq_len = size[0]
-            self.label_len = size[1]
-            self.pred_len = size[2]
-
-        assert flag in ["train", "val", "test"]
-        type_map = {"train": 0, "val": 1, "test": 2}
-        self.set_type = type_map[flag]
-        self.train_ratio = getattr(args, "train_ratio", 0.7)
-        self.val_ratio = getattr(args, "val_ratio", 0.2)
-        self.train_end = getattr(args, "train_end", None)
-        if self.train_end is not None:
-            self.train_end = pd.to_datetime(self.train_end)
-
-        if self.set_type == 0:
-            self.dynamic_scalers: dict[str, StandardScaler] = {}
-        else:
-            self.dynamic_scalers = args.dynamic_scalers
-
-        self.features = features
-        self.target = target
-        self.timeenc = timeenc
-        self.freq = freq
-
-        self.root_path = root_path
-        self.data_path = data_path  # folder path
-        self.static_path = os.path.join(root_path, "static/static_features_dk.csv")
-
-        self.diff = getattr(args, "diff", False)
-        self.__read_data__()
-
-        # Share per-well scalers back through args so val/test can pick them up
-        if self.set_type == 0:
-            args.dynamic_scalers = self.dynamic_scalers
-
-        # Combined scaler kept for downstream API compatibility. Dynamic features
-        # are already per-well normalised (~N(0,1)), so the dynamic block is
-        # identity; only the static block carries real statistics.
-        self.scaler = StandardScaler()
-        n_dynamic = next(iter(self.dynamic_scalers.values())).mean_.shape[0]
-        self.scaler.mean_ = np.concat([np.zeros(n_dynamic), self.scaler_static.mean_])
-        self.scaler.scale_ = np.concat([np.ones(n_dynamic), self.scaler_static.scale_])
-
-    def __read_data__(self):
-        import glob
-
-        # Get all DK files
-        mw_files = glob.glob(os.path.join(self.root_path, self.data_path, "DK_*.csv"))
-        self.ts_ids = sorted([os.path.basename(f).replace(".csv", "") for f in mw_files])
-
-        self.train_ids = self.ts_ids
-        self.val_ids = self.ts_ids
-        self.test_ids = self.ts_ids
-
-        #TODO implement leaving out some wells
-        if self.set_type == 0:
-            relevant_mws = self.train_ids
-        elif self.set_type == 1:
-            relevant_mws = self.val_ids
-        else:
-            relevant_mws = self.test_ids
-
-        self.well_data = {}
-        self.mw_list = []
-        self.cutoffs = [0]
-
-        static_df = pd.read_csv(self.static_path, index_col=0)
-        # Build "DK_X" index to match file names
-        static_df["ts_id"] = "DK_" + static_df["ts_id"].astype(int).astype(str)
-        static_df.set_index("ts_id", inplace=True)
-
-        static_df.drop(
-            ["lon", "lat", "loc_id", "HYRAUM_MHD", "PreState"],
-            axis=1,
-            inplace=True,
-        )
-
-        categorical_cols = [
-            "HUEK250_RT",
-            "HUEK250_CT",
-            "HUEK250_DC",
-            "HUEK250_GC",
-        ]
-        self.encoders = {}
-        for col in categorical_cols:
-            le = LabelEncoder()
-            static_df[col] = le.fit_transform(static_df[col].astype(str))
-            self.encoders[col] = le
-
-        valid_train_mws = [m for m in self.train_ids if m in static_df.index]
-        static_train = static_df.loc[valid_train_mws]
-        self.scaler_static = StandardScaler().fit(static_train.values)
-        static_df = pd.DataFrame(
-            self.scaler_static.transform(static_df), columns=static_df.columns, index=static_df.index
-        )
-
-        for ts_id in tqdm(relevant_mws,desc="Loading data"):
-            df_raw = pd.read_csv(os.path.join(self.root_path, self.data_path, f"{ts_id}.csv"), index_col=0)
-            df_raw.index = pd.to_datetime(df_raw.index, utc=True).tz_localize(None).normalize()
-            df_raw.index.name = "date"
-            df_raw = df_raw.reset_index()
-
-            n = len(df_raw)
-            if self.train_end is not None:
-                train_cut = int((df_raw["date"] <= self.train_end).sum())
-            else:
-                train_cut = int(n * self.train_ratio)
-            val_cut = train_cut + int(n * self.val_ratio)
-
-            if self.set_type == 0:
-                df_raw = df_raw.iloc[:train_cut]
-            elif self.set_type == 1:
-                df_raw = df_raw.iloc[train_cut:val_cut]
-            else:
-                df_raw = df_raw.iloc[val_cut:]
-
-            if ts_id not in static_df.index:
-                print(f"Skipping {ts_id}, no static")
-                continue
-            static_row = static_df.loc[ts_id]
-            static_features = static_row.values
-
-            if self.diff:
-                cols = [self.target] if self.features in ["S", "MS"] else list(df_raw.columns[1:])
-                df_diff = df_raw[cols].diff()
-                df_diff.iloc[0] = 0
-                df_diff.columns = df_diff.columns + "_d1"
-                df_raw = pd.concat([df_raw, df_diff], axis=1)
-
-            cols = list(df_raw.columns)
-            cols.remove("date")
-            df_raw = df_raw[["date", *cols]]
-
-            if self.features in {"M", "MS"}:
-                cols_data = df_raw.columns[1:]
-                df_data = df_raw[cols_data]
-            elif self.features == "S" and self.diff:
-                df_data = df_raw[[self.target, f"{self.target}_d1"]]
-            else:
-                df_data = df_raw[[self.target]]
-            #TODO this probably should be a number of different
-            if self.set_type == 0:
-                self.dynamic_scalers[ts_id] = StandardScaler().fit(df_data.values)
-
-            df_stamp = df_raw[["date"]]
-            df_stamp["date"] = pd.to_datetime(df_stamp.date)
-            data_stamp = get_data_stamp(df_stamp, self.timeenc, self.freq)
-
-            data_stamp = torch.tensor(data_stamp, dtype=torch.float32)
-
-            num_windows = len(df_data.values) - self.seq_len - self.pred_len + 1
-            if num_windows > 0:
-                self.well_data[ts_id] = {
-                    "data_x": df_data.values,
-                    "data_stamp": data_stamp,
-                    "width_dynamic": df_data.values.shape[1],
-                    "static": static_features,
-                    "data_x_raw": df_raw.set_index("date"),
-                }
-
-                self.mw_list.append(ts_id)
-                self.cutoffs.append(self.cutoffs[-1] + num_windows)
-
-        for ts_id in self.mw_list:
-            self.well_data[ts_id]["data_x"] = torch.tensor(
-                self.dynamic_scalers[ts_id].transform(self.well_data[ts_id]["data_x"]),
-                dtype=torch.float32,
-            )
-
-    @property
-    def data_x_raw(self):
-        first_well = next(iter(self.well_data.keys()))
-        return self.well_data[first_well]["data_x_raw"]
-
-
-
-    def __getitem__(self, index):
-        for j in range(len(self.cutoffs) - 1):
-            if index < self.cutoffs[j + 1]:
-                ts_id = self.mw_list[j]
-                i = index - self.cutoffs[j]
-                break
-        data = self.well_data[ts_id]
-
-        s_begin = i
-        s_end = s_begin + self.seq_len
-        r_begin = s_end - self.label_len
-        r_end = r_begin + self.label_len + self.pred_len
-
-        seq_x = data["data_x"][s_begin:s_end]
-        seq_y = data["data_x"][r_begin:r_end]
-        seq_x_mark = data["data_stamp"][s_begin:s_end]
-        seq_y_mark = data["data_stamp"][r_begin:r_end]
-
-        if self.diff:
-            if self.features == "M":
-                seq_x[0, data["width_dynamic"] // 2 :] = 0
-            elif self.features in {"MS", "S"}:
-                seq_x[0, -1] = 0
-
-        static_repeated = np.tile(data["static"], (self.seq_len, 1))
-        seq_x = torch.cat([seq_x, torch.tensor(static_repeated, dtype=torch.float32)], dim=1)
-
-        static_repeated_y = np.tile(data["static"], (self.label_len + self.pred_len, 1))
-        seq_y = torch.cat([seq_y, torch.tensor(static_repeated_y, dtype=torch.float32)], dim=1)
-
-        return seq_x, seq_y, seq_x_mark, seq_y_mark
-
-    def __len__(self) -> int:
-        return self.cutoffs[-1]
-
-    def inverse_transform(self, data):
-        return data
-
-    def get_pred_index(self):
-        return []
-
 
 class Dataset_GEMS(Dataset):
     """Single-source dataset for gems-dk (DK_*.csv) or gems-ger (MW_*.csv).
@@ -418,7 +182,7 @@ class Dataset_GEMS(Dataset):
         file_pattern="DK_*.csv",
         evap_col="evaporation_sum",
         precip_col="total_precipitation_sum",
-        ext_forecast_length=7,
+        ext_forecast_length=None,
         coord_cols=("lon", "lat"),
         coord_crs="EPSG:4326",
         dynamic_cols=None,
@@ -458,6 +222,25 @@ class Dataset_GEMS(Dataset):
         # should evaluate generalisation to held-out locations.
         holdout = getattr(args, "holdout_wells", None)
         self.holdout_wells = set(holdout) if holdout else set()
+        # When True, the two forecast columns (evaporation_pred /
+        # precipitation_pred) are split out of seq_x and concatenated
+        # onto seq_x_mark / seq_y_mark instead -- i.e. treated as
+        # known-in-advance covariates rather than observed past values.
+        # The per-well scaler still fits them; they just live in a
+        # separate ``data_forecast`` tensor that __getitem__ folds into
+        # x_mark. ``args.known_len_extra`` is set to 2 in this mode so
+        # downstream models can size their known-feature embeddings.
+        self.forecast_in_mark = bool(getattr(args, "forecast_in_mark", False))
+        # When False, the ``evaporation_pred`` / ``precipitation_pred``
+        # columns are not added at all and the dataset returns purely
+        # measured dynamic features. Use this to train baselines that
+        # don't condition on any forecast (synthetic or real). Implies
+        # forecast_in_mark is also a no-op.
+        self.use_forecasts = bool(getattr(args, "use_forecasts", True))
+        # Convenience: the only places that split forecast cols out of
+        # seq_x are gated on this. With use_forecasts=False there are no
+        # forecast cols at all, so forecast_in_mark is silently ignored.
+        self._mark_forecast_cols = self.forecast_in_mark and self.use_forecasts
 
         if self.set_type == 0:
             # In combined mode (Dataset_GEMS_Combined), the DK sub-dataset
@@ -474,7 +257,12 @@ class Dataset_GEMS(Dataset):
         self.timeenc = timeenc
         self.freq = freq
 
-        # Globally-shared params (apply to every source).
+        # Globally-shared params (apply to every source). ext_forecast_length
+        # also flows via ``args`` to match the train_end / test_start /
+        # holdout_wells / forecast_in_mark pattern - the kwarg wins when
+        # explicitly passed, otherwise we fall back to the attribute.
+        if ext_forecast_length is None:
+            ext_forecast_length = getattr(args, "ext_forecast_length", 7)
         self.ext_forecast_length = int(ext_forecast_length)
         self.resample = resample
         self.wells = list(wells) if wells is not None else None
@@ -534,20 +322,28 @@ class Dataset_GEMS(Dataset):
                 f"summary printed above."
             )
         self.scaler = StandardScaler()
-        n_dynamic = next(iter(self.dynamic_scalers.values())).mean_.shape[0]
+        n_dynamic_total = next(iter(self.dynamic_scalers.values())).mean_.shape[0]
+        # The forecast cols live in data_forecast / x_mark when
+        # forecast_in_mark is set; with use_forecasts=False they don't
+        # exist at all - either way they don't appear in seq_x.
+        n_dynamic_seq_x = n_dynamic_total - (2 if self._mark_forecast_cols else 0)
         n_static = self.scaler_static.mean_.shape[0]
-        self.scaler.mean_ = np.concat([np.zeros(n_dynamic), self.scaler_static.mean_])
-        self.scaler.scale_ = np.concat([np.ones(n_dynamic), self.scaler_static.scale_])
+        self.scaler.mean_ = np.concat([np.zeros(n_dynamic_seq_x), self.scaler_static.mean_])
+        self.scaler.scale_ = np.concat([np.ones(n_dynamic_seq_x), self.scaler_static.scale_])
 
         # Expose the feature-index layout for models that need it (e.g. the
         # TemporalFusionTransformer's TFTEmbedding). __getitem__ concats
         # [dynamic, static] along the last axis, so observed sits at the
-        # front and static at the back. Setting these on args lets the model
-        # skip the hardcoded datatype_dict lookup.
-        self.observed_pos = list(range(n_dynamic))
-        self.static_pos = list(range(n_dynamic, n_dynamic + n_static))
+        # front and static at the back.
+        self.observed_pos = list(range(n_dynamic_seq_x))
+        self.static_pos = list(range(n_dynamic_seq_x, n_dynamic_seq_x + n_static))
         args.observed_pos = self.observed_pos
         args.static_pos = self.static_pos
+        # Hint for models that size their known-feature embeddings off
+        # ``get_known_len(embed, freq) + known_len_extra``: in
+        # forecast_in_mark mode there are 2 additional known features
+        # (evap_pred + precip_pred) appended to x_mark.
+        args.known_len_extra = 2 if self._mark_forecast_cols else 0
 
     # Subclass hook: set up extra state before __read_data__ runs.
     def _init_extra(self) -> None:
@@ -591,18 +387,36 @@ class Dataset_GEMS(Dataset):
     # ------------------------------------------------------------------
     def _fill_forecast_cols(self, df_raw: pd.DataFrame, lon, lat,
                             *, evap_col: str, precip_col: str) -> pd.DataFrame:
-        """Shift-mode forecast: pred[t] = measured[t + ext_forecast_length].
-        The last ``ext`` rows fall back to the current-day value.
-        ``evap_col`` / ``precip_col`` are passed explicitly so multi-source
-        loading can use each source's own column names."""
-        ext = self.ext_forecast_length
+        """Populate the ``*_pred`` columns.
+
+        Two flavours, controlled by ``self.forecast_in_mark``:
+
+        - Default (``forecast_in_mark=False``): shift-mode synthetic
+          forecast. ``pred[t] = measured[t + ext_forecast_length]``; the
+          last ``ext`` rows fall back to the current-day value. These cols
+          end up at indices ``-2`` / ``-1`` of ``seq_x`` so each past row
+          carries an ext-step look-ahead.
+
+        - ``forecast_in_mark=True``: no shift; ``pred[t] = measured[t]``.
+          These cols are split out of ``seq_x`` and folded onto
+          ``seq_x_mark`` / ``seq_y_mark`` so the model sees future-aligned
+          values via the future rows of ``seq_y_mark``, not by peeking
+          ahead inside each past row.
+        """
+        if not self.use_forecasts:
+            return df_raw
         for col in (evap_col, precip_col):
             if col not in df_raw.columns:
                 raise ValueError(
                     f"Missing forecast source column '{col}' in {list(df_raw.columns)}"
                 )
-        df_raw["evaporation_pred"] = df_raw[evap_col].shift(-ext).fillna(df_raw[evap_col])
-        df_raw["precipitation_pred"] = df_raw[precip_col].shift(-ext).fillna(df_raw[precip_col])
+        if self.forecast_in_mark:
+            df_raw["evaporation_pred"] = df_raw[evap_col]
+            df_raw["precipitation_pred"] = df_raw[precip_col]
+        else:
+            ext = self.ext_forecast_length
+            df_raw["evaporation_pred"] = df_raw[evap_col].shift(-ext).fillna(df_raw[evap_col])
+            df_raw["precipitation_pred"] = df_raw[precip_col].shift(-ext).fillna(df_raw[precip_col])
         return df_raw
 
     def _window_starts(self, df_raw: pd.DataFrame) -> list[int]:
@@ -794,9 +608,13 @@ class Dataset_GEMS(Dataset):
 
             # Per-source dynamic_cols filter; the two forecast cols stay
             # at the end so Dataset_GEMS_Forecast can address them via -2/-1.
+            # When use_forecasts=False they're absent and we don't append
+            # them either.
             dyn = src.get("dynamic_cols")
             if dyn is not None:
-                forecast_cols = ["evaporation_pred", "precipitation_pred"]
+                forecast_cols = (
+                    ["evaporation_pred", "precipitation_pred"] if self.use_forecasts else []
+                )
                 dyn_keep = [c for c in dyn
                             if c in df_raw.columns and c != "date" and c not in forecast_cols]
                 keep_cols = ["date"] + dyn_keep + forecast_cols
@@ -841,10 +659,16 @@ class Dataset_GEMS(Dataset):
 
             window_starts = self._window_starts(df_raw)
             if window_starts:
+                # When forecast_in_mark is on, the two forecast cols (always
+                # at indices -2, -1 after the dynamic_cols reorder) will be
+                # peeled off after scaling and stored in ``data_forecast``;
+                # width_dynamic reflects what ends up in seq_x.
+                width_full = df_data.values.shape[1]
+                width_dyn = width_full - (2 if self._mark_forecast_cols else 0)
                 self.well_data[ts_id] = {
                     "data_x": df_data.values, #TODO hier direkt normalisierte werte reinschreiben
                     "data_stamp": data_stamp,
-                    "width_dynamic": df_data.values.shape[1],
+                    "width_dynamic": width_dyn,
                     "static": static_features,
                     "data_x_raw": df_raw.set_index("date"),
                     "window_starts": window_starts,
@@ -855,10 +679,15 @@ class Dataset_GEMS(Dataset):
                 skipped_no_windows += 1
 
         for ts_id in self.mw_list:
-            self.well_data[ts_id]["data_x"] = torch.tensor(
-                self.dynamic_scalers[ts_id].transform(self.well_data[ts_id]["data_x"]),
-                dtype=torch.float32,
-            )
+            scaled = self.dynamic_scalers[ts_id].transform(self.well_data[ts_id]["data_x"])
+            if self._mark_forecast_cols:
+                # Split: first N-2 cols stay in seq_x, last 2 go into
+                # data_forecast and get folded onto seq_x_mark / seq_y_mark
+                # in __getitem__.
+                self.well_data[ts_id]["data_x"] = torch.tensor(scaled[:, :-2], dtype=torch.float32)
+                self.well_data[ts_id]["data_forecast"] = torch.tensor(scaled[:, -2:], dtype=torch.float32)
+            else:
+                self.well_data[ts_id]["data_x"] = torch.tensor(scaled, dtype=torch.float32)
 
         # Summary of dropped wells so silent skips become visible.
         dropped = skipped_no_static + skipped_short + skipped_no_windows
@@ -896,8 +725,18 @@ class Dataset_GEMS(Dataset):
 
         seq_x = data["data_x"][s_begin:s_end]
         seq_y = data["data_x"][r_begin:r_end]
-        seq_x_mark = data["data_stamp"][s_begin:s_end]
-        seq_y_mark = data["data_stamp"][r_begin:r_end]
+        if "data_forecast" in data:
+            # forecast_in_mark: append the (scaled) forecast cols to the
+            # time-feature mark tensors so they appear as known covariates.
+            seq_x_mark = torch.cat(
+                [data["data_stamp"][s_begin:s_end], data["data_forecast"][s_begin:s_end]], dim=-1
+            )
+            seq_y_mark = torch.cat(
+                [data["data_stamp"][r_begin:r_end], data["data_forecast"][r_begin:r_end]], dim=-1
+            )
+        else:
+            seq_x_mark = data["data_stamp"][s_begin:s_end]
+            seq_y_mark = data["data_stamp"][r_begin:r_end]
 
         if self.diff:
             if self.features == "M":
@@ -946,11 +785,35 @@ class Dataset_GEMS_Forecast(Dataset_GEMS):
     """
 
     def __init__(self, *args, forecast_dir, **kwargs):
+        # ECMWF forecasts only cover 2013+ and are issued monthly. The
+        # per-(R, m) sample restriction yields very few train windows
+        # (often zero on gems-ger, where train ends well before 2013),
+        # so training on this class is almost always a mistake. The
+        # gemsdk_main dispatchers use shift-mode (Dataset_GEMS) for the
+        # train pass and only switch to this class for val/test. Warn
+        # before super().__init__ so the message lands even if the
+        # subsequent load fails (e.g. empty train slice).
+        if kwargs.get("flag") == "train":
+            warnings.warn(
+                "Dataset_GEMS_Forecast is intended for evaluation, not "
+                "training: the issuance-anchored windowing is very sparse "
+                "on the train split and pre-2013 wells contribute nothing. "
+                "Use Dataset_GEMS for the train flag and Dataset_GEMS_Forecast "
+                "only for val/test.",
+                stacklevel=2,
+            )
         self.forecast_dir = Path(forecast_dir)
         self._evap_fc_da: xr.DataArray | None = None
         self._precip_fc_da: xr.DataArray | None = None
         self._issuance_dates: pd.DatetimeIndex | None = None
         super().__init__(*args, **kwargs)
+        # Real-forecast dataset requires the forecast cols to exist.
+        if not self.use_forecasts:
+            raise ValueError(
+                "Dataset_GEMS_Forecast requires use_forecasts=True - the "
+                "(R, m) per-sample logic operates on evaporation_pred / "
+                "precipitation_pred which use_forecasts=False suppresses."
+            )
 
     # ------------------------------------------------------------------
     # Forecast file loading: keep the ensemble dim. ECMWF released 25
@@ -1119,25 +982,50 @@ class Dataset_GEMS_Forecast(Dataset_GEMS):
         r_begin = s_end - self.label_len
         r_end = r_begin + self.label_len + self.pred_len
 
-        seq_x = data["data_x"][s_begin:s_end].clone()
+        # Per-(R, m) forecast injection. Two layouts:
+        #
+        # - default (forecast cols in seq_x at -2/-1): the LAST pred_len
+        #   rows of seq_x get overridden so each past-row carries the
+        #   "ext-steps-ahead" forecast value (shift-mode semantics).
+        #
+        # - forecast_in_mark: the forecast cols live in data_forecast and
+        #   are concatenated onto seq_x_mark / seq_y_mark unshifted.
+        #   seq_x_mark therefore only represents *past* timestamps and
+        #   stays untouched; only the prediction-horizon rows of
+        #   seq_y_mark get the real (R, m) forecast at lead 1..pred_len -
+        #   that's the only place the model is allowed to look ahead.
+        forecast_in_mark = "data_forecast" in data
+        seq_x = data["data_x"][s_begin:s_end]
         seq_y = data["data_x"][r_begin:r_end]
-        seq_x_mark = data["data_stamp"][s_begin:s_end]
-        seq_y_mark = data["data_stamp"][r_begin:r_end]
 
-        # Inject per-(R, m) forecast into the last pred_len rows of seq_x
-        # at the evaporation_pred / precipitation_pred columns (-2 / -1).
-        # Forecast tensors are global (shape (ens, ref, period, lat, lon));
-        # we index them with the well's grid cell + (R, m), then scale into
-        # the well's normalised space.
-        forecast_start_idx = self.seq_len - self.pred_len
-        if forecast_start_idx >= 0:
+        if forecast_in_mark:
+            seq_x_mark = torch.cat(
+                [data["data_stamp"][s_begin:s_end],
+                 data["data_forecast"][s_begin:s_end]],
+                dim=-1,
+            )
+            fc_y = data["data_forecast"][r_begin:r_end].clone()
             lat_idx, lon_idx = data["lat_idx"], data["lon_idx"]
             raw_e = self._evap_daily[m_idx, R_idx, :self.pred_len, lat_idx, lon_idx]
             raw_p = self._precip_daily[m_idx, R_idx, :self.pred_len, lat_idx, lon_idx]
             em, es = data["scaler_evap"]
             pm, ps = data["scaler_precip"]
-            seq_x[forecast_start_idx:forecast_start_idx + self.pred_len, -2] = (raw_e - em) / es
-            seq_x[forecast_start_idx:forecast_start_idx + self.pred_len, -1] = (raw_p - pm) / ps
+            fc_y[self.label_len:self.label_len + self.pred_len, 0] = (raw_e - em) / es
+            fc_y[self.label_len:self.label_len + self.pred_len, 1] = (raw_p - pm) / ps
+            seq_y_mark = torch.cat([data["data_stamp"][r_begin:r_end], fc_y], dim=-1)
+        else:
+            seq_x = seq_x.clone()
+            seq_x_mark = data["data_stamp"][s_begin:s_end]
+            seq_y_mark = data["data_stamp"][r_begin:r_end]
+            forecast_start_idx = self.seq_len - self.pred_len
+            if forecast_start_idx >= 0:
+                lat_idx, lon_idx = data["lat_idx"], data["lon_idx"]
+                raw_e = self._evap_daily[m_idx, R_idx, :self.pred_len, lat_idx, lon_idx]
+                raw_p = self._precip_daily[m_idx, R_idx, :self.pred_len, lat_idx, lon_idx]
+                em, es = data["scaler_evap"]
+                pm, ps = data["scaler_precip"]
+                seq_x[forecast_start_idx:forecast_start_idx + self.pred_len, -2] = (raw_e - em) / es
+                seq_x[forecast_start_idx:forecast_start_idx + self.pred_len, -1] = (raw_p - pm) / ps
 
         if self.diff:
             if self.features == "M":

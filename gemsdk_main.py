@@ -11,9 +11,9 @@ from tqdm import tqdm
 
 from dataset import Dataset_GEMS, Dataset_GEMS_Combined, Dataset_GEMS_Forecast, random_holdout_wells
 from forecastlib.data_provider.data_module import CustomDataModule
-from forecastlib.models.LightningWrapper import CustomLightningModule, UncertaintyLightningModule
-from forecastlib.utils.callbacks import GemsGerCallback
+from callbacks import GemsGerCallback
 from forecastlib.utils.tools import ConfigTracker, parse_yaml_combinations, setup_gpu_args
+from lightning_module import LightningModule_GEMS
 
 MONITOR = "val_loss"
 PREFERED_GPU = 2
@@ -368,10 +368,7 @@ def main():
             data_module.setup(stage="fit")
             config = data_module.infer_args()
 
-            if config["model"] == "LSTM_uncertain":
-                lightning_module = UncertaintyLightningModule(config)
-            else:
-                lightning_module = CustomLightningModule(config)
+            lightning_module = LightningModule_GEMS(config)
 
             logger = TensorBoardLogger(config["log_dir"], default_hp_metric=True)
 
