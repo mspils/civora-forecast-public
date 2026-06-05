@@ -432,10 +432,57 @@ class Dataset_GEMS(Dataset):
     # ------------------------------------------------------------------
     # Per-source static loading (used by __read_data__).
     # ------------------------------------------------------------------
+    def _gems_cache(self) -> dict:
+        """Args-scoped cache shared across the train/val/test instances of
+        a single training run (the data_module reuses the same ``args``
+        object for all three). Buckets:
+
+        - ``static``    : ``{source_key -> (sdf, lon_lat, ts_ids)}``
+        - ``well``      : ``{(source_key, ts_id, resample) -> df_postresample}``
+        - ``forecast``  : ``{(forecast_dir, resample) -> bundle dict}``
+
+        A fresh ``args`` (e.g. per yaml combination) gets its own cache,
+        so the previous combination's parsed data is released naturally.
+        """
+        cache = getattr(self.args, "_gems_cache", None)
+        if cache is None:
+            cache = {"static": {}, "well": {}, "forecast": {}}
+            self.args._gems_cache = cache
+        return cache
+
+    @staticmethod
+    def _source_cache_key(src: dict) -> tuple:
+        """Stable key for the static-loading cache (per source)."""
+        return (
+            src["root_path"],
+            src["data_path"],
+            src["static_filename"],
+            src["static_id_col"],
+            src["id_prefix"],
+            src["file_pattern"],
+        )
+
     def _load_source_static(self, src: dict) -> tuple[pd.DataFrame, pd.DataFrame, list[str]]:
         """Load one source's static file, convert coords to lon/lat, filter
         to STATIC_COLS, and enumerate its well file list (after the optional
-        ``wells`` filter). Returns ``(static_df, lon_lat_df, ts_ids)``."""
+        ``wells`` filter). Returns ``(static_df, lon_lat_df, ts_ids)``.
+
+        The result is cached on ``args._gems_cache["static"]`` so the
+        val/test instances built later by ``CustomDataModule.setup`` get a
+        cached copy instead of re-reading + re-projecting the static CSV.
+        """
+        cache = self._gems_cache()["static"]
+        key = self._source_cache_key(src) + (
+            tuple(self.STATIC_COLS),
+            frozenset(self.wells) if self.wells is not None else None,
+        )
+        hit = cache.get(key)
+        if hit is not None:
+            sdf_cached, lon_lat_cached, ts_ids_cached = hit
+            # Return copies so the per-instance encoder fitting in
+            # __read_data__ doesn't mutate the cached frame.
+            return sdf_cached.copy(), lon_lat_cached.copy(), list(ts_ids_cached)
+
         files = glob.glob(os.path.join(src["root_path"], src["data_path"], src["file_pattern"]))
         ts_ids = sorted(os.path.basename(f).replace(".csv", "") for f in files)
         if self.wells is not None:
@@ -470,6 +517,7 @@ class Dataset_GEMS(Dataset):
                 f"Static cols missing from {src['static_filename']}: {missing}"
             )
         sdf = sdf[present]
+        cache[key] = (sdf.copy(), lon_lat.copy(), list(ts_ids))
         return sdf, lon_lat, ts_ids
 
     def __read_data__(self):
@@ -538,33 +586,54 @@ class Dataset_GEMS(Dataset):
                 skipped_no_static += 1
                 continue
 
-            df_raw = pd.read_csv(
-                os.path.join(src["root_path"], src["data_path"], f"{ts_id}.csv"),
-                index_col=0,
+            # Per-well CSV read + rename + resample is split-independent;
+            # cache the post-resample DataFrame so val/test reuse the
+            # work from train. A ``None`` entry encodes "skipped on
+            # NaN" - the warning fires once on first miss.
+            well_cache = self._gems_cache()["well"]
+            well_key = (
+                src["root_path"], src["data_path"], ts_id,
+                self.resample,
+                tuple(src.get("accumulated_cols") or ()),
+                tuple(sorted((src.get("rename") or {}).items())),
             )
-            df_raw.index = pd.to_datetime(df_raw.index, utc=True).tz_localize(None).normalize()
-            df_raw.index.name = "date"
-            df_raw = df_raw.reset_index()
+            if well_key in well_cache:
+                cached = well_cache[well_key]
+                if cached is None:
+                    continue
+                df_raw = cached.copy()
+            else:
+                df_raw = pd.read_csv(
+                    os.path.join(src["root_path"], src["data_path"], f"{ts_id}.csv"),
+                    index_col=0,
+                )
+                df_raw.index = pd.to_datetime(df_raw.index, utc=True).tz_localize(None).normalize()
+                df_raw.index.name = "date"
+                df_raw = df_raw.reset_index()
 
-            if df_raw.isna().any().any():
-                warnings.warn(f"NaNs found in {ts_id}, skipping")
-                continue
+                if df_raw.isna().any().any():
+                    warnings.warn(f"NaNs found in {ts_id}, skipping")
+                    well_cache[well_key] = None
+                    continue
 
-            # Per-source rename: maps source-specific columns to canonical
-            # ones so DK and GER share a uniform column vocabulary in
-            # combined training (downstream config uses the canonical names).
-            if src.get("rename"):
-                df_raw = df_raw.rename(columns=src["rename"])
+                # Per-source rename: maps source-specific columns to
+                # canonical ones so DK and GER share a uniform column
+                # vocabulary in combined training (downstream config
+                # uses the canonical names).
+                if src.get("rename"):
+                    df_raw = df_raw.rename(columns=src["rename"])
 
-            # Optional resampling (this source's accumulated_cols decide
-            # which columns sum vs. mean).
-            if self.resample is not None:
-                rule = "W-MON" if str(self.resample).upper() == "W" else self.resample
-                acc = set(src["accumulated_cols"])
-                df_raw = df_raw.set_index("date")
-                agg = {c: ("sum" if c in acc else "mean") for c in df_raw.columns}
-                df_raw = df_raw.resample(rule).agg(agg)
-                df_raw = df_raw.dropna(subset=[self.target]).reset_index()
+                # Optional resampling (this source's accumulated_cols
+                # decide which columns sum vs. mean).
+                if self.resample is not None:
+                    rule = "W-MON" if str(self.resample).upper() == "W" else self.resample
+                    acc = set(src["accumulated_cols"])
+                    df_raw = df_raw.set_index("date")
+                    agg = {c: ("sum" if c in acc else "mean") for c in df_raw.columns}
+                    df_raw = df_raw.resample(rule).agg(agg)
+                    df_raw = df_raw.dropna(subset=[self.target]).reset_index()
+
+                well_cache[well_key] = df_raw.copy()
 
             # Length filter: drop wells that won't yield enough data after
             # the (chronological) train/val/test split. Counted in
@@ -847,6 +916,25 @@ class Dataset_GEMS_Forecast(Dataset_GEMS):
         return out.sortby("forecast_reference_time")
 
     def _init_extra(self) -> None:
+        # The whole netcdf bundle (raw DataArrays, daily-increment
+        # tensors, issuance dates, lat/lon coords) is split-independent
+        # and identical across the train/val/test instances built by
+        # ``CustomDataModule.setup``. Cache it on the shared args object
+        # so the val/test instances skip the (~1.6 GB) load + diff +
+        # Monday-snap step.
+        fc_cache = self._gems_cache()["forecast"]
+        cache_key = (str(self.forecast_dir), self.resample)
+        hit = fc_cache.get(cache_key)
+        if hit is not None:
+            self._evap_fc_da = hit["evap_fc_da"]
+            self._precip_fc_da = hit["precip_fc_da"]
+            self._issuance_dates = hit["issuance_dates"]
+            self._evap_daily = hit["evap_daily"]
+            self._precip_daily = hit["precip_daily"]
+            self._fc_lats = hit["fc_lats"]
+            self._fc_lons = hit["fc_lons"]
+            return
+
         self._evap_fc_da = self._load_forecast_da("evaporation")
         self._precip_fc_da = self._load_forecast_da("total_precipitation")
         ref = pd.to_datetime(self._evap_fc_da.forecast_reference_time.values).normalize()
@@ -889,6 +977,16 @@ class Dataset_GEMS_Forecast(Dataset_GEMS):
         self._precip_daily = torch.tensor(precip_arr, dtype=torch.float32)
         self._fc_lats = self._evap_fc_da.latitude.values
         self._fc_lons = self._evap_fc_da.longitude.values
+
+        fc_cache[cache_key] = {
+            "evap_fc_da":      self._evap_fc_da,
+            "precip_fc_da":    self._precip_fc_da,
+            "issuance_dates":  self._issuance_dates,
+            "evap_daily":      self._evap_daily,
+            "precip_daily":    self._precip_daily,
+            "fc_lats":         self._fc_lats,
+            "fc_lons":         self._fc_lons,
+        }
 
     def _nearest_grid(self, lon: float, lat: float) -> tuple[int, int]:
         lat_idx = int(np.argmin(np.abs(self._fc_lats - lat)))
