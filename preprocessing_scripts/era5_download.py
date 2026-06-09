@@ -179,11 +179,20 @@ def _get_successful(client: Client) -> dict[_JobKey, Any]:
 # ---------------------------------------------------------------------------
 
 
+def _delete_job(remote: Any, label: str) -> None:
+    try:
+        remote.delete()
+        logger.info("Deleted job: %s", label)
+    except Exception:  # noqa: BLE001
+        logger.debug("Could not delete job for %s (may already be gone).", label)
+
+
 def _download_ready(remote: Any, target: Path, label: str) -> Path:
     """Attach to an existing CDS job (accepted, running, or successful) and download."""
     logger.info("Waiting/downloading existing job: %s", label)
     remote.download(str(target))
     logger.info("Saved: %s", target.name)
+    _delete_job(remote, label)
     return target
 
 
@@ -198,6 +207,7 @@ def _submit_and_download(
     logger.info("Job %s submitted (%s)", remote.request_id, label)
     remote.download(str(target))
     logger.info("Saved: %s", target.name)
+    _delete_job(remote, label)
     return target
 
 
