@@ -46,18 +46,17 @@ defaults:
   ext_forecast_length: 31
   forecast_dir: dataset/denmark_data/ecmwf_forecast
 
-  # Align dynamic features across the two sources so seq_x has a uniform
-  # shape. Both lists are 3 entries (target + evap + precip); the two
-  # forecast cols are appended automatically as the last two dynamic
-  # columns by Dataset_GEMS.
-  dynamic_cols_dk:
+  # Both sources are renamed to a canonical vocabulary in
+  # Dataset_GEMS / gemsdk_main, so dynamic_cols is identical across DK
+  # and GER. (`tas` = mean temperature, `pr` = precip sum, `evap_act` =
+  # actual evapotranspiration; the two forecast cols are appended
+  # automatically.)
+  dynamic_cols_dk:  &dyn_cols
     - GWL
-    - evaporation_sum
-    - total_precipitation_sum
-  dynamic_cols_ger:
-    - GWL
-    - DWD_evapo_p
-    - HYRAS_pr
+    - tas
+    - pr
+    - evap_act
+  dynamic_cols_ger: *dyn_cols
 
   train_ratio: 0.7
   val_ratio: 0.2

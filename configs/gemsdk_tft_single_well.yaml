@@ -93,6 +93,8 @@ combinations:
       - 215
     freq:
       - D
+    min_length:
+      - 500
 
   # ---- DK weekly, single well ----
   - wells:

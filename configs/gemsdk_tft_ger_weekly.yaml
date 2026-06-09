@@ -9,14 +9,14 @@ defaults:
   model_id: gemsdk_tft_ger_weekly
   model: TemporalFusionTransformer
 
-  seq_len: 31
+  seq_len: 52
   label_len: 8
   itr: 1
   log_dir: logs/gemsdk_tft/ger_weekly
 
   num_workers: 10
   train_epochs: 50
-  batch_size: 32
+  batch_size: 512
   patience: 3
   learning_rate: 0.0001
   loss: MSE
@@ -30,6 +30,7 @@ defaults:
   features: MS
   freq: W
   diff: false
+  forecast_in_mark : True
 
   # GER data is weekly-on-Mondays already; the W-MON resample is a no-op
   # but keeps the forecast variant happy (it requires a Monday anchor).
@@ -37,8 +38,14 @@ defaults:
   ext_forecast_length: 31
   forecast_dir: dataset/denmark_data/ecmwf_forecast
 
-  train_ratio: 0.7
-  val_ratio: 0.2
+  # gems-ger split as in the source paper: train 1991-2007, early-stopping
+  # val 2008-2012, test 2013-onwards (~10 years of held-out evaluation).
+  # train_end / test_start override the ratio-based split; whatever sits
+  # between them lands in val.
+  train_end: "2007-12-31"
+  test_start: "2013-01-01"
+  train_ratio: 0.7       # ignored once train_end is set
+  val_ratio: 0.2         # ignored once test_start is set
 
   decomp_type: series_decomp
   checkpoints: ./checkpoints/
@@ -72,11 +79,20 @@ defaults:
     - 128
     - 128
   p_hidden_layers: 2
-  augmentation_ratio: 0
+  #augmentation_ratio: 0
 
 combinations:
   - pred_len:
-      - 31
+      - 8
     dataset_mode:
       - ger
-      - ger_forecast
+      #- ger_forecast
+    forecast_in_mark :
+      - true
+      - false
+  - pred_len:
+      - 8
+    dataset_mode:
+      - ger
+    use_forecasts:
+      - false
