@@ -2,3 +2,10 @@ dataset/
 .env
 logs/
 __pycache__/
+.vscode/launch.json
+.devcontainer/devcontainer.json
+.gitignore
+.claude/settings.local.json
+uv.lock
+screenlog.0
+.venv/

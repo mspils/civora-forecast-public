@@ -5,14 +5,17 @@ Copernicus Climate Data Store.
 
 Successful CDS jobs are downloaded without resubmitting; accepted/running
 jobs are attached and waited on rather than resubmitted.  Files that already
-exist on disk are skipped.  Up to ``max_parallel`` requests are submitted and
-downloaded in parallel.
+exist on disk are skipped, except current-year files that predate the most
+recent monthly release (those are re-downloaded to pick up newly published
+months).  Up to ``max_parallel`` requests are submitted and downloaded in
+parallel.
 
 Usage:
     python forecast_download.py [forecast_download_config.yaml]
 """
 
 import argparse
+import datetime
 import logging
 import os
 from concurrent.futures import CancelledError, ThreadPoolExecutor, as_completed
@@ -67,15 +70,57 @@ def parse_args() -> argparse.Namespace:
 # ---------------------------------------------------------------------------
 # Request builder
 # ---------------------------------------------------------------------------
+RELEASE_DAY = 8 #latest day each month when the forecast is released
 
 
-def build_request(year: int, variable: str, bbox: dict) -> dict:
+def _latest_available_month(today: datetime.date) -> int:
+    """Last month of *today*'s year for which a forecast has been released.
+
+    Returns 0 when no month of the current year is available yet (i.e. early
+    in January, before the release day)."""
+    month = today.month
+    if today.day < RELEASE_DAY:
+        month -= 1
+    return month
+
+
+def _request_months(year: int, today: datetime.date) -> list[str]:
+    """Months to request for *year*, capped at what has been released.
+
+    Past years return all twelve months; the current year is capped at the
+    latest released month; future years return nothing."""
+    if year < today.year:
+        last = 12
+    elif year > today.year:
+        last = 0
+    else:
+        last = _latest_available_month(today)
+    return [f"{m:02d}" for m in range(1, last + 1)]
+
+
+def _is_stale(target: Path, year: int, today: datetime.date) -> bool:
+    """True if *target* for the current *year* predates the latest release.
+
+    Files for past years are complete and never go stale.  A current-year file
+    is stale when it was last written before the most recent monthly release,
+    meaning it is missing newly published month(s) and should be replaced."""
+    if year != today.year:
+        return False
+    last = _latest_available_month(today)
+    if last < 1:
+        return False
+    release = datetime.date(year, last, RELEASE_DAY)
+    modified = datetime.date.fromtimestamp(target.stat().st_mtime)
+    return modified < release
+
+
+def build_request(year: int, variable: str, bbox: dict, today: datetime.date) -> dict:
     return {
         "originating_centre": "ecmwf",
         "system": "51",
         "variable": [variable],
         "year": [str(year)],
-        "month": [f"{m:02d}" for m in range(1, 13)],
+        "month": _request_months(year, today),
         "day": ["01"],
         "leadtime_hour": [str(i) for i in range(24, 5161, 24)],
         "data_format": DATA_FORMAT,
@@ -87,13 +132,16 @@ def build_request(year: int, variable: str, bbox: dict) -> dict:
 # CDS job-status helpers
 # ---------------------------------------------------------------------------
 
-# Key used to track jobs: (year, variable)
-_JobKey = tuple[str, str]
+# Key used to track jobs: (year, variable, months).  The month set is part of
+# the key so a current-year request is matched only to a CDS job covering the
+# same months — a stale job with fewer months will not be reused.
+_JobKey = tuple[str, str, tuple[str, ...]]
 
 
 def _pairs_from_request(req: dict) -> set[_JobKey]:
+    months = tuple(sorted(str(m) for m in req.get("month", [])))
     return {
-        (str(year), str(var))
+        (str(year), str(var), months)
         for year in req.get("year", [])
         for var in req.get("variable", [])
     }
@@ -185,30 +233,42 @@ def _build_tasks(
     bbox: dict,
     in_progress: dict[_JobKey, Any],
     successful: dict[_JobKey, Any],
+    today: datetime.date,
 ) -> list[tuple[dict, Path, str, Any]]:
     """Return (request, target, label, remote_or_None) for each file to download.
 
-    Jobs whose target file already exists are skipped.  Jobs that are
-    accepted/running are attached to.  Jobs that are already successful are
-    downloaded immediately.  Only missing jobs with no existing CDS request
-    are submitted as new jobs.
+    Years/months that have not been released yet are skipped.  Target files
+    that already exist are skipped, unless a current-year file is stale (older
+    than the latest release), in which case it is re-downloaded.  Jobs that are
+    accepted/running are attached to and successful jobs are downloaded
+    immediately; only files with no matching CDS request are submitted anew.
     """
     tasks: list[tuple[dict, Path, str, Any]] = []
     for year in years:
         for variable in variables:
+            request = build_request(year, variable, bbox, today)
+            if not request["month"]:
+                logger.info("SKIP (not released):  Forecast %s %s", year, variable)
+                continue
+
             target = DATA_DIR / f"forecast_{year}_{variable}.{DATA_FORMAT}"
-            key: _JobKey = (str(year), variable)
+            key: _JobKey = (str(year), variable, tuple(sorted(request["month"])))
             label = f"Forecast {year} {variable}"
-            if target.exists():
+
+            if target.exists() and not _is_stale(target, year, today):
                 logger.info("SKIP (exists):        %s", target.name)
-            elif key in in_progress:
+                continue
+            if target.exists():
+                logger.info("STALE (re-download):  %s", target.name)
+
+            if key in in_progress:
                 logger.info("ATTACH (in progress): %s", label)
-                tasks.append((build_request(year, variable, bbox), target, label, in_progress[key]))
+                tasks.append((request, target, label, in_progress[key]))
             elif key in successful:
                 logger.info("DOWNLOAD (done job):  %s", label)
-                tasks.append((build_request(year, variable, bbox), target, label, successful[key]))
+                tasks.append((request, target, label, successful[key]))
             else:
-                tasks.append((build_request(year, variable, bbox), target, label, None))
+                tasks.append((request, target, label, None))
     return tasks
 
 
@@ -225,6 +285,8 @@ def download_forecast(config_path: Path = _DEFAULT_CONFIG) -> None:
     bbox: dict = cfg["bbox"]
     max_parallel: int = cfg["max_parallel"]
 
+    today = datetime.date.today()
+
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     client = Client(url=os.getenv("cds_url"), key=os.getenv("cds_key"))
     client.check_authentication()
@@ -237,7 +299,7 @@ def download_forecast(config_path: Path = _DEFAULT_CONFIG) -> None:
     if successful:
         logger.info("  Successful (ready to download): %s", set(successful))
 
-    tasks = _build_tasks(years, variables, bbox, in_progress, successful)
+    tasks = _build_tasks(years, variables, bbox, in_progress, successful, today)
 
     if not tasks:
         logger.info("Nothing to download.")
