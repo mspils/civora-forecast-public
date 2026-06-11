@@ -222,6 +222,17 @@ class Dataset_GEMS(Dataset):
         # should evaluate generalisation to held-out locations.
         holdout = getattr(args, "holdout_wells", None)
         self.holdout_wells = set(holdout) if holdout else set()
+        # Honest "newly-installed sensor" simulation for held-out wells.
+        # When set, a held-out well's per-well scaler is fit on only its
+        # first ``holdout_history_days`` rows and its test forecast origins
+        # are restricted so the encoder window ends within those rows -
+        # i.e. a sensor installed N days ago, predicting into the well's
+        # later (still-observed) GWL. ``None`` keeps the original behaviour
+        # (scaler + windows over the full series), so this is a no-op unless
+        # the yaml/args set it.
+        self.holdout_history_days = getattr(args, "holdout_history_days", None)
+        if self.holdout_history_days is not None:
+            self.holdout_history_days = int(self.holdout_history_days)
         # When True, the two forecast columns (evaporation_pred /
         # precipitation_pred) are split out of seq_x and concatenated
         # onto seq_x_mark / seq_y_mark instead -- i.e. treated as
@@ -419,12 +430,22 @@ class Dataset_GEMS(Dataset):
             df_raw["precipitation_pred"] = df_raw[precip_col].shift(-ext).fillna(df_raw[precip_col])
         return df_raw
 
-    def _window_starts(self, df_raw: pd.DataFrame) -> list[int]:
+    def _window_starts(self, df_raw: pd.DataFrame, max_s_end=None) -> list[int]:
         """Return the valid ``s_begin`` indices for one (already-split) well.
-        Base class allows every position that yields a full window."""
+        Base class allows every position that yields a full window.
+
+        ``max_s_end`` (honest held-out-well simulation): when given, the
+        encoder is additionally constrained to *end* within the first
+        ``max_s_end`` rows, i.e. ``s_begin + seq_len <= max_s_end``. Only
+        origins whose look-back fits the available history are emitted; the
+        forecast horizon still extends into the well's later observed rows
+        so it can be scored."""
         n = len(df_raw)
         last = n - self.seq_len - self.pred_len + 1
-        return list(range(max(0, last)))
+        upper = max(0, last)
+        if max_s_end is not None:
+            upper = min(upper, max(0, int(max_s_end) - self.seq_len + 1))
+        return list(range(upper))
 
     # ------------------------------------------------------------------
     # Data loading
@@ -607,6 +628,8 @@ class Dataset_GEMS(Dataset):
                     os.path.join(src["root_path"], src["data_path"], f"{ts_id}.csv"),
                     index_col=0,
                 )
+                df_raw = df_raw[:"2026-04-30"]#TODO remove once weather data is available
+
                 df_raw.index = pd.to_datetime(df_raw.index, utc=True).tz_localize(None).normalize()
                 df_raw.index.name = "date"
                 df_raw = df_raw.reset_index()
@@ -716,8 +739,15 @@ class Dataset_GEMS(Dataset):
             if self.set_type == 0:
                 # For holdouts in train mode we still want to fit the
                 # per-well scaler so the test pass can read it back, but
-                # we won't emit train windows below.
-                self.dynamic_scalers[ts_id] = StandardScaler().fit(df_data.values)
+                # we won't emit train windows below. For an honest
+                # newly-installed-sensor simulation, fit the scaler on only
+                # the first ``holdout_history_days`` rows - the data such a
+                # well would actually have.
+                if is_holdout and self.holdout_history_days is not None:
+                    fit_values = df_data.values[: self.holdout_history_days]
+                else:
+                    fit_values = df_data.values
+                self.dynamic_scalers[ts_id] = StandardScaler().fit(fit_values)
                 if is_holdout:
                     continue
 
@@ -726,7 +756,12 @@ class Dataset_GEMS(Dataset):
             data_stamp = get_data_stamp(df_stamp, self.timeenc, self.freq)
             data_stamp = torch.tensor(data_stamp, dtype=torch.float32)
 
-            window_starts = self._window_starts(df_raw)
+            max_s_end = (
+                self.holdout_history_days
+                if (is_holdout and self.holdout_history_days is not None)
+                else None
+            )
+            window_starts = self._window_starts(df_raw, max_s_end=max_s_end)
             if window_starts:
                 # When forecast_in_mark is on, the two forecast cols (always
                 # at indices -2, -1 after the dynamic_cols reorder) will be
@@ -895,24 +930,27 @@ class Dataset_GEMS_Forecast(Dataset_GEMS):
             raise FileNotFoundError(
                 f"No forecast files matching forecast_*_{var_suffix}.netcdf in {self.forecast_dir}"
             )
-        loaded: list[xr.DataArray] = []
-        max_n = 1
-        for p in paths:
-            ds = xr.open_dataset(p, engine="netcdf4")
-            da = ds[list(ds.data_vars)[0]]
-            if "number" not in da.dims:
-                da = da.expand_dims(number=[0])
-            max_n = max(max_n, da.sizes["number"])
-            loaded.append(da)
 
-        padded: list[xr.DataArray] = []
-        for da in loaded:
-            cur_n = da.sizes["number"]
-            if cur_n < max_n:
-                da = da.pad(number=(0, max_n - cur_n), constant_values=np.nan)
-                da = da.assign_coords(number=np.arange(max_n))
-            padded.append(da.load())
-        out = xr.concat(padded, dim="forecast_reference_time")
+        ds = xr.open_mfdataset(sorted(paths), combine="by_coords")
+        out = ds.data_vars[list(ds.data_vars)[0]]
+        # loaded: list[xr.DataArray] = []
+        # max_n = 1
+        # for p in paths:
+        #     ds = xr.open_dataset(p, engine="netcdf4")
+        #     da = ds[list(ds.data_vars)[0]]
+        #     if "number" not in da.dims:
+        #         da = da.expand_dims(number=[0])
+        #     max_n = max(max_n, da.sizes["number"])
+        #     loaded.append(da)
+
+        # padded: list[xr.DataArray] = []
+        # for da in loaded:
+        #     cur_n = da.sizes["number"]
+        #     if cur_n < max_n:
+        #         da = da.pad(number=(0, max_n - cur_n), constant_values=np.nan)
+        #         da = da.assign_coords(number=np.arange(max_n))
+        #     padded.append(da.load())
+        # out = xr.concat(padded, dim="forecast_reference_time")
         return out.sortby("forecast_reference_time")
 
     def _init_extra(self) -> None:
@@ -1023,6 +1061,14 @@ class Dataset_GEMS_Forecast(Dataset_GEMS):
             data = self.well_data[ts_id]
             df = data["data_x_raw"]
             n = len(df)
+            # Honest held-out simulation: restrict issuance rows so the
+            # encoder (which ends on the issuance row R) falls within the
+            # well's first ``holdout_history_days`` rows.
+            max_s_end = (
+                self.holdout_history_days
+                if (ts_id in self.holdout_wells and self.holdout_history_days is not None)
+                else None
+            )
 
             if ts_id not in self._lon_lat.index or "lon" not in self._lon_lat.columns:
                 del self.well_data[ts_id]
@@ -1046,6 +1092,10 @@ class Dataset_GEMS_Forecast(Dataset_GEMS):
                 s_begin = row_idx - self.seq_len + 1
                 if s_begin < 0 or row_idx + 1 + self.pred_len > n:
                     continue
+                # Honest held-out simulation: the encoder ends at the
+                # issuance row, so require s_end = row_idx + 1 <= max_s_end.
+                if max_s_end is not None and (row_idx + 1) > max_s_end:
+                    continue
                 # Members without padded NaN at this grid cell.
                 for m in np.where(valid_cell[:, R_idx])[0]:
                     windows.append((s_begin, R_idx, int(m)))
@@ -1060,7 +1110,12 @@ class Dataset_GEMS_Forecast(Dataset_GEMS):
                 data["scaler_evap"] = (float(sc.mean_[-2]), float(sc.scale_[-2]))
                 data["scaler_precip"] = (float(sc.mean_[-1]), float(sc.scale_[-1]))
                 new_mw_list.append(ts_id)
+                #vergleich = self._precip_fc_da.sel(forecast_reference_time="2022-01-01",number=0).values
+                #pd.DataFrame(np.diff(vergleich,axis=0,prepend=0)[:,lat_idx,lon_idx]).describe()
+                #data["data_x_raw"]["precipitation_pred"]["2022-01-01":][:225].describe()
+
                 new_cutoffs.append(new_cutoffs[-1] + len(windows))
+
             else:
                 del self.well_data[ts_id]
 

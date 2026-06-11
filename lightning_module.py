@@ -24,9 +24,11 @@ wanted.
 
 import warnings
 
+import lightning.pytorch as pl
 import numpy as np
 import pandas as pd
 import torch
+from lightning.pytorch.callbacks import EarlyStopping, ModelCheckpoint
 from torch.utils.data import DataLoader, Subset
 
 from forecastlib.models.LightningWrapper import CustomLightningModule
@@ -38,6 +40,22 @@ class LightningModule_GEMS(CustomLightningModule):
 
     See module docstring for the rationale.
     """
+
+    @classmethod
+    def from_disk(cls, model_dir, device=None):
+        """Restore the model and repair ``args.timeenc``.
+
+        ``CustomDataModule`` derives ``timeenc`` from ``embed`` at train time
+        (``0 if embed != "timeF" else 1``), but the model never reads it, so it
+        isn't saved in the checkpoint hparams and the base ``from_disk`` leaves
+        it unset. Any dataset rebuilt for evaluation (e.g. by ``transfer_eval``)
+        would then get the wrong time features - and ``timeenc=0`` also trips a
+        pandas-2 bug in forecastlib's ``get_data_stamp``. Recompute it here so
+        every ``from_disk`` consumer agrees with how the model was trained.
+        """
+        model = super().from_disk(model_dir, device=device)
+        model.args.timeenc = 0 if getattr(model.args, "embed", "timeF") != "timeF" else 1
+        return model
 
     def predict_step(self, batch, batch_idx, dataloader_idx=0):
         outputs, batch_x, batch_y = self._common_step(batch, batch_idx)
@@ -193,3 +211,110 @@ def predict_per_member(model, dataset, batch_size=None, num_workers=0, wells=Non
         "true":            unscaled_true.numpy().ravel(),
     })
     return df.set_index(["ts_id", "forecast_origin", "member", "forecast_step"]).sort_index()
+
+
+def freeze_backbone(model, *, unfreeze=("out_projection",)):
+    """Freeze every parameter of ``model.model`` except those whose qualified
+    name contains one of ``unfreeze`` (default: the TFT decoder's
+    ``out_projection`` head, i.e. ``temporal_fusion_decoder.out_projection``).
+
+    Use before few-shot fine-tuning so a handful of new-well windows can
+    recalibrate the output head without disturbing the backbone learned across
+    many wells. ``configure_optimizers`` builds Adam over all parameters, but
+    frozen ones never receive a gradient and are therefore skipped, so flipping
+    ``requires_grad`` is all that's needed.
+
+    Returns ``(n_trainable, n_total)`` parameter counts.
+    """
+    n_train = n_total = 0
+    for name, p in model.model.named_parameters():
+        train = any(tok in name for tok in unfreeze)
+        p.requires_grad_(train)
+        n_total += p.numel()
+        n_train += p.numel() if train else 0
+    return n_train, n_total
+
+
+def finetune_on_well(
+    model,
+    train_dataset,
+    val_dataset=None,
+    *,
+    lr=1e-5,
+    max_epochs=20,
+    patience=2,
+    batch_size=None,
+    num_workers=0,
+    freeze=True,
+    unfreeze=("out_projection",),
+    accelerator="auto",
+    devices=1,
+    log_dir=None,
+):
+    """Few-shot fine-tune a pretrained ``LightningModule_GEMS`` on one new
+    well's available windows.
+
+    ``train_dataset`` / ``val_dataset`` are ``Dataset_GEMS`` instances built
+    for the single new well over the data it actually has. By default the TFT
+    backbone is frozen (see :func:`freeze_backbone`) and only the decoder output
+    projection is adapted, with a low LR and early stopping on ``val_loss`` to
+    resist overfitting the few windows a recently-installed sensor provides.
+
+    Note: forming even one training window needs ``seq_len + pred_len`` rows of
+    on-site data, so a well with only ``seq_len`` days (zero-shot territory)
+    cannot be fine-tuned at a long horizon yet - wait for more data or shorten
+    ``pred_len``. An empty ``train_dataset`` raises ``ValueError``.
+
+    Returns the fine-tuned model (best checkpoint reloaded when a val set is
+    given, else the last-step weights).
+    """
+    if len(train_dataset) == 0:
+        raise ValueError(
+            "finetune_on_well: train_dataset is empty - the well has too little "
+            "history to form a (seq_len + pred_len) window. Wait for more data "
+            "or shorten seq_len/pred_len."
+        )
+
+    # Steer configure_optimizers (which reads these plain attributes) toward a
+    # short, low-LR fine-tune without modifying forecastlib.
+    model.learning_rate = float(lr)
+    model.num_epochs = int(max_epochs)
+
+    if freeze:
+        n_train, n_total = freeze_backbone(model, unfreeze=unfreeze)
+        pct = 100.0 * n_train / max(n_total, 1)
+        print(f"[finetune] trainable params: {n_train}/{n_total} ({pct:.1f}%); "
+              f"unfreeze={list(unfreeze)}")
+
+    bs = int(batch_size) if batch_size is not None else int(getattr(model.args, "batch_size", 256))
+    train_loader = DataLoader(train_dataset, batch_size=bs, shuffle=True, num_workers=num_workers)
+    val_loader = (
+        DataLoader(val_dataset, batch_size=bs, shuffle=False, num_workers=num_workers)
+        if val_dataset is not None and len(val_dataset) > 0 else None
+    )
+
+    callbacks = []
+    ckpt = None
+    if val_loader is not None:
+        ckpt = ModelCheckpoint(dirpath=log_dir, save_top_k=1, monitor="val_loss",
+                               mode="min", save_weights_only=True)
+        callbacks = [ckpt, EarlyStopping(monitor="val_loss", mode="min", patience=patience)]
+
+    trainer = pl.Trainer(
+        logger=False,
+        accelerator=accelerator,
+        devices=devices,
+        max_epochs=max_epochs,
+        enable_checkpointing=val_loader is not None,
+        callbacks=callbacks,
+        log_every_n_steps=1,
+        deterministic=False,
+    )
+    trainer.fit(model, train_loader, val_loader)
+
+    if ckpt is not None and ckpt.best_model_path:
+        # Reload best weights into the same module, keeping args / scaler intact.
+        state = torch.load(ckpt.best_model_path, map_location=model.device)
+        model.load_state_dict(state["state_dict"])
+    model.eval()
+    return model

@@ -356,8 +356,19 @@ def main():
                 ),
             ]
 
-            dk_h  = random_holdout_wells("static/static_features_dk.csv",
-                             fraction=0.1, root_path="dataset/denmark_data")
+            # Held-out wells stand in for newly-instrumented locations.
+            # Fraction + seed are config-driven so the SAME wells are held
+            # out across every variant (seq_len sweep, zero-shot vs
+            # fine-tune) for a fair comparison; both default to the previous
+            # hardcoded values. ``holdout_history_days`` (read by the
+            # dataset off args) optionally fits their scaler / forecast
+            # origins to only the first N days, matching a recently-installed
+            # sensor.
+            holdout_fraction = config.get("holdout_fraction", 0.1)
+            holdout_seed = config.get("holdout_seed", 42)
+            dk_h = random_holdout_wells("static/static_features_dk.csv",
+                             fraction=holdout_fraction, seed=holdout_seed,
+                             root_path="dataset/denmark_data")
             #ger_h = random_holdout_wells("static/static_features_MW_1toMW_3207.csv",
             #                 fraction=0.05,
             #                 static_id_col="MW_ID", id_prefix="MW_",
