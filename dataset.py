@@ -85,6 +85,7 @@ def random_holdout_wells(
     static_id_col="ts_id",
     id_prefix="DK_",
     root_path=None,
+    data_path="dynamic",
     seed=42,
 ):
     """Return a random subset of canonical ts_ids from a static-features CSV.
@@ -121,6 +122,17 @@ def random_holdout_wells(
     if not ids.str.startswith(id_prefix).all():
         ids = id_prefix + sdf[static_id_col].astype(int).astype(str)
     ids = ids.tolist()
+    # The static CSV also lists wells whose dynamic series was discarded
+    # during download (too short), so no per-well CSV exists. Sample only
+    # from wells with an actual data file - otherwise a 10% fraction
+    # nominally holds out N wells but most of them can never be evaluated.
+    dyn_dir = Path(root_path) / data_path if root_path else Path(data_path)
+    have_file = {p.stem for p in dyn_dir.glob(f"{id_prefix}*.csv")}
+    n_listed = len(ids)
+    ids = [t for t in ids if t in have_file]
+    if len(ids) < n_listed:
+        print(f"[random_holdout_wells] sampling from {len(ids)}/{n_listed} wells "
+              f"in {path.name} that have a file in {dyn_dir}/")
     if fraction is not None:
         if not 0 < fraction <= 1:
             raise ValueError(f"fraction must be in (0, 1], got {fraction}")
@@ -233,6 +245,15 @@ class Dataset_GEMS(Dataset):
         self.holdout_history_days = getattr(args, "holdout_history_days", None)
         if self.holdout_history_days is not None:
             self.holdout_history_days = int(self.holdout_history_days)
+        # Evaluation over the WHOLE record: when set, the test split keeps
+        # every well's full series (like holdout wells already do) instead of
+        # the last chronological slice. Forecast origins then span all years -
+        # the substrate for a continuous multi-year expected-GWL estimate.
+        # Deliberately leaky (test windows overlap the training period and the
+        # train-slice scalers), so use it for inference/exploration, not for
+        # reporting test skill. Holdout wells keep their holdout semantics
+        # (incl. the optional holdout_history_days cap).
+        self.eval_full_series = bool(getattr(args, "eval_full_series", False))
         # When True, the two forecast columns (evaporation_pred /
         # precipitation_pred) are split out of seq_x and concatenated
         # onto seq_x_mark / seq_y_mark instead -- i.e. treated as
@@ -673,7 +694,11 @@ class Dataset_GEMS(Dataset):
             is_holdout = ts_id in self.holdout_wells
             if is_holdout and self.set_type == 1:
                 continue
-            if not is_holdout:
+            # eval_full_series: the test split keeps every well's whole record
+            # (holdout wells already do). Train/val splits stay chronological
+            # so scaler fitting is unchanged.
+            use_full = is_holdout or (self.eval_full_series and self.set_type == 2)
+            if not use_full:
                 n = len(df_raw)
                 if self.train_end is not None:
                     train_cut = int((df_raw["date"] <= self.train_end).sum())
@@ -815,6 +840,10 @@ class Dataset_GEMS(Dataset):
         return self.well_data[first_well]["data_x_raw"]
 
     def __getitem__(self, index):
+        if index < 0 or index >= len(self):
+            msg = f"Index {index} out of range for dataset of length {len(self)}"
+            raise IndexError(msg)
+
         for j in range(len(self.cutoffs) - 1):
             if index < self.cutoffs[j + 1]:
                 ts_id = self.mw_list[j]
@@ -1123,6 +1152,10 @@ class Dataset_GEMS_Forecast(Dataset_GEMS):
         self.cutoffs = new_cutoffs
 
     def __getitem__(self, index):
+        if index < 0 or index >= len(self):
+            msg = f"Index {index} out of range for dataset of length {len(self)}"
+            raise IndexError(msg)
+
         for j in range(len(self.cutoffs) - 1):
             if index < self.cutoffs[j + 1]:
                 ts_id = self.mw_list[j]

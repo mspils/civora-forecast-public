@@ -58,7 +58,7 @@ class GemsGerCallback(Callback):
                 with per-location keys.
         """
         super().__init__()
-        default_metrics = ["mae", "rmse", "r2", "nse", "bias"]
+        default_metrics = ["mae", "rmse","nse","mape","wape"]
         chosen_metrics = chosen_metrics or default_metrics
         self.chosen_metrics = mt.get_metric_dict(chosen_metrics)
         self.real_forecast_factory = real_forecast_factory

@@ -32,7 +32,7 @@ from lightning.pytorch.callbacks import EarlyStopping, ModelCheckpoint
 from torch.utils.data import DataLoader, Subset
 
 from forecastlib.models.LightningWrapper import CustomLightningModule
-
+from tqdm import tqdm
 
 class LightningModule_GEMS(CustomLightningModule):
     """CustomLightningModule variant that doesn't pretend to inverse-
@@ -152,7 +152,7 @@ def predict_per_member(model, dataset, batch_size=None, num_workers=0, wells=Non
     device = model.device
     preds, trues = [], []
     with torch.no_grad():
-        for batch in loader:
+        for batch in tqdm(loader):
             moved = [t.to(device) if torch.is_tensor(t) else t for t in batch]
             _x, p, t = model.predict_step(moved, 0)
             # predict_step indexes target/base via a 1-element list, so

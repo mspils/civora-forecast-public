@@ -43,6 +43,7 @@ import pandas as pd
 
 import forecastlib.utils.metrics as mt
 from forecastlib.data_provider.data_module import CustomDataModule
+from forecastlib.utils.tools import load_model_settings
 from gemsdk_main import _Dataset_GEMS_DK_Forecast, random_holdout_wells
 from lightning_module import LightningModule_GEMS, predict_per_member
 
@@ -75,7 +76,7 @@ def resolve_holdout_wells(args):
     )
 
 
-def build_forecast_set(run_dir, flag="test"):
+def build_forecast_set(run_dir, flag="test", full_series=False, device=None):
     """Rebuild the data side from the checkpoint via ``CustomDataModule`` and
     return the real-ECMWF-forecast dataset for ``flag`` (default "test").
 
@@ -92,8 +93,33 @@ def build_forecast_set(run_dir, flag="test"):
     and contribute no train windows - so use flag="test" for the held-out
     zero-shot evaluation. (A benign "Forecast is intended for evaluation"
     warning fires during the train build.)
+
+    ``full_series=True`` sets ``args.eval_full_series`` so the test split keeps
+    every well's WHOLE record instead of the last chronological slice: forecast
+    origins then span all years and far more wells survive the seq+pred window
+    filter. Deliberately leaky (test overlaps the training period), so use it
+    for zero-/few-shot exploration and continuous-series inference, not for
+    reporting test skill.
+
+    ``device`` (e.g. "cpu", "cuda:1") overrides the device pickled in the
+    checkpoint; pass the same value to ``load_run`` so the model and the data
+    agree.
     """
-    dm = CustomDataModule.from_disk(Path(run_dir), dataset_class=_Dataset_GEMS_DK_Forecast)
+    run_dir = Path(run_dir)
+    if not full_series:
+        # Canonical path: from_disk handles device + dataset_class for us.
+        dm = CustomDataModule.from_disk(
+            run_dir, device=device, dataset_class=_Dataset_GEMS_DK_Forecast)
+    else:
+        # from_disk has no hook for the extra eval_full_series flag, so mirror
+        # its load_model_settings + load_from_checkpoint path and set the
+        # attribute on args before setup() builds the datasets.
+        dm_args = load_model_settings(run_dir, device)
+        dm_args.data = _Dataset_GEMS_DK_Forecast
+        dm_args.eval_full_series = True
+        checkpoint_path = next((run_dir / "checkpoints").iterdir())
+        dm = CustomDataModule.load_from_checkpoint(
+            checkpoint_path, map_location=device, args=dm_args)
     return {"train": dm.train_set, "val": dm.val_set, "test": dm.test_set}[flag]
 
 
@@ -104,13 +130,23 @@ def ensemble_to_series(df: pd.DataFrame) -> pd.DataFrame:
     """Reduce a ``predict_per_member`` frame (indexed by ts_id / forecast_origin
     / member / forecast_step, columns pred,true) to an ensemble summary per
     (ts_id, forecast_origin, forecast_step): median prediction, 10/90%
-    quantile band, and the (member-invariant) observed value. This is both the
-    scoring input and the substrate for a continuous expected-GWL plot."""
+    quantile band, full member min/max envelope, and the (member-invariant)
+    observed value. This is both the scoring input and the substrate for a
+    continuous expected-GWL plot.
+
+    ``in_envelope`` flags whether the observation falls inside the ensemble's
+    full min/max range (1.0/0.0 per forecast point); averaged in the metric
+    tables it gives the share of forecasts the ensemble envelope contains."""
     g = df.groupby(level=["ts_id", "forecast_origin", "forecast_step"])
     out = g["pred"].median().to_frame("pred_median")
     out["pred_q10"] = g["pred"].quantile(0.10)
     out["pred_q90"] = g["pred"].quantile(0.90)
+    out["pred_min"] = g["pred"].min()
+    out["pred_max"] = g["pred"].max()
     out["true"] = g["true"].first()
+    out["in_envelope"] = (
+        (out["true"] >= out["pred_min"]) & (out["true"] <= out["pred_max"])
+    ).astype(float)
     return out
 
 
@@ -123,8 +159,9 @@ def per_well_step_metrics(series_df: pd.DataFrame, metric_names=DEFAULT_METRICS)
     each well we pivot the ensemble-median prediction and the observed value
     into (forecast_origin x forecast_step) matrices and apply each metric,
     yielding a value per step. Returns a DataFrame indexed by
-    (ts_id, forecast_step) with one column per metric plus ``n_origins`` (the
-    number of issuances each step was scored over).
+    (ts_id, forecast_step) with one column per metric, ``in_envelope`` (the
+    share of issuances whose observation lies within the ensemble min/max
+    range at that lead) and ``n_origins`` (the number of issuances scored).
 
     Note: NSE / R^2 normalise by variance across origins, so they need >= 2
     issuances; with a single origin they are undefined (nan/inf). mae / rmse /
@@ -136,16 +173,20 @@ def per_well_step_metrics(series_df: pd.DataFrame, metric_names=DEFAULT_METRICS)
         # rows = issuances, cols = lead step; aligned pred/true matrices.
         pred = sub["pred_median"].unstack("forecast_step")
         true = sub["true"].unstack("forecast_step").reindex(columns=pred.columns)
+        env = sub["in_envelope"].unstack("forecast_step").reindex(columns=pred.columns)
         steps = pred.columns.to_numpy()
         pred_arr = pred.to_numpy(dtype=float)
         true_arr = true.to_numpy(dtype=float)
+        env_arr = env.to_numpy(dtype=float)
         # Drop any incomplete issuance rows so a stray gap can't poison a step.
         valid = ~(np.isnan(pred_arr).any(axis=1) | np.isnan(true_arr).any(axis=1))#TODO print warning in this case
-        pred_arr, true_arr = pred_arr[valid], true_arr[valid]
+        pred_arr, true_arr, env_arr = pred_arr[valid], true_arr[valid], env_arr[valid]
         if len(pred_arr) == 0:
             continue
         # Each metric reduces over axis 0 (issuances) -> one value per step.
         cols = {name: np.asarray(fn(true_arr, pred_arr)).reshape(-1) for name, fn in metric_fns.items()}
+        # Share of issuances within the ensemble min/max envelope at each lead.
+        cols["in_envelope"] = np.nanmean(env_arr, axis=0)
         f = pd.DataFrame(cols, index=pd.Index(steps, name="forecast_step"))
         f.insert(0, "ts_id", ts_id)
         f["n_origins"] = len(pred_arr)
@@ -155,9 +196,10 @@ def per_well_step_metrics(series_df: pd.DataFrame, metric_names=DEFAULT_METRICS)
 
 def skill_by_step(step_metrics: pd.DataFrame, metric_names=DEFAULT_METRICS) -> pd.DataFrame:
     """Pool the per-well, per-step metrics into a lead-time skill curve: mean of
-    each metric over wells, indexed by forecast_step. This is the headline -
-    forecast quality as a function of horizon, across the held-out wells."""
-    cols = [m for m in metric_names if m in step_metrics.columns]
+    each metric (and the ensemble envelope coverage) over wells, indexed by
+    forecast_step. This is the headline - forecast quality as a function of
+    horizon, across the held-out wells."""
+    cols = [m for m in (*metric_names, "in_envelope") if m in step_metrics.columns]
     return step_metrics.groupby(level="forecast_step")[cols].mean()
 
 
@@ -175,12 +217,15 @@ def per_well_aggregate_metrics(series_df: pd.DataFrame, metric_names=DEFAULT_MET
     for ts_id, sub in series_df.groupby(level="ts_id"):
         true = sub["true"].to_numpy(dtype=float)
         pred = sub["pred_median"].to_numpy(dtype=float)
+        env = sub["in_envelope"].to_numpy(dtype=float)
         mask = ~(np.isnan(true) | np.isnan(pred))
-        true, pred = true[mask], pred[mask]
+        true, pred, env = true[mask], pred[mask], env[mask]
         if len(true) == 0:
             continue
         # 1-D pooled arrays -> each metric reduces to a single scalar.
         row = {name: float(np.asarray(fn(true, pred)).reshape(-1)[0]) for name, fn in metric_fns.items()}
+        # Share of this well's forecasts inside the ensemble min/max envelope.
+        row["in_envelope"] = float(np.nanmean(env))
         row["n"] = int(len(true))
         rows[ts_id] = row
     return pd.DataFrame.from_dict(rows, orient="index").sort_index()
@@ -236,6 +281,14 @@ def main():
     p.add_argument("--metrics", nargs="*", default=DEFAULT_METRICS)
     p.add_argument("--batch-size", type=int, default=None)
     p.add_argument("--num-workers", type=int, default=0)
+    p.add_argument("--device", default=None,
+                   help="Device for the model and data (e.g. 'cpu', 'cuda', "
+                        "'cuda:1'). Overrides the device saved in the checkpoint; "
+                        "defaults to the saved one.")
+    p.add_argument("--full-series", action="store_true",
+                   help="Evaluate over every well's WHOLE record instead of the "
+                        "test slice (leaky: overlaps the training period; for "
+                        "exploration / continuous-series inference).")
     p.add_argument("--out", type=Path, default=None,
                    help="Optional CSV for the per-(well, forecast_step) metrics.")
     p.add_argument("--curve-out", type=Path, default=None,
@@ -246,13 +299,14 @@ def main():
                    help="Optional CSV path for the continuous (median+band) series.")
     args = p.parse_args()
 
-    model = load_run(args.run_dir)
+    model = load_run(args.run_dir, device=args.device)
     model.eval()
-    print(f"[transfer_eval] loaded {args.run_dir}; "
+    print(f"[transfer_eval] loaded {args.run_dir} on {model.device}; "
           f"seq_len={model.args.seq_len} pred_len={model.args.pred_len} "
-          f"dataset_mode={getattr(model.args, 'dataset_mode', '?')}")
+          f"data={model.args.data}")
 
-    ds = build_forecast_set(args.run_dir, flag="test")
+    ds = build_forecast_set(args.run_dir, flag="test",
+                            full_series=args.full_series, device=args.device)
     held = resolve_holdout_wells(ds.args)
     print(f"[transfer_eval] {len(held)} holdout wells; "
           f"{len(ds.mw_list)} wells have forecast windows in the test set.")
