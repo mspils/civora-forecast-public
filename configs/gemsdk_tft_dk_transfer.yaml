@@ -1,0 +1,118 @@
+# DK only, daily, TemporalFusionTransformer -- TRANSFER / new-well variant.
+#
+# Goal 2: train across many DK wells, then apply to newly-instrumented wells
+# that have little on-site history. Two levers vs. the plain daily config:
+#
+#   1. Short encoder (seq_len sweep) so a freshly-installed well qualifies
+#      sooner AND a fixed history yields many more forecast origins -> the
+#      substrate for a continuous multi-year estimate.
+#   2. forecast_in_mark: weather forecasts enter the decoder as known-future
+#      covariates (not as a peek-ahead inside seq_x), so the model leans on
+#      the forecast rather than on a long on-site GWL look-back.
+#
+# Held-out DK wells stand in for new wells; holdout_history_days makes the
+# evaluation honest (their per-well scaler + forecast origins use only the
+# first N days, as a sensor installed N days ago would have).
+#
+#   python gemsdk_main.py --yaml configs/gemsdk_tft_dk_transfer.yaml
+defaults:
+  model_id: gemsdk_tft_dk_transfer
+  model: TemporalFusionTransformer
+
+  # seq_len is swept below; label_len kept small so it stays <= the
+  # shortest swept seq_len (30). pred_len matched to the ECMWF horizon.
+  seq_len: 60
+  label_len: 14
+  itr: 1
+  log_dir: logs/gemsdk_tft/dk_transfer
+
+  num_workers: 10
+  train_epochs: 50
+  batch_size: 512
+  patience: 3
+  learning_rate: 0.0001
+  loss: MSE
+  lradj: cosine
+
+  data: GEMSDK            # placeholder; overwritten by gemsdk_main per mode
+  root_path: dataset/denmark_data
+  data_path: dynamic
+  target: GWL
+  date_col: date
+  features: MS
+  freq: D
+  diff: false
+
+  # The lever: forecasts as known-future covariates in the decoder.
+  forecast_in_mark: true
+  ext_forecast_length: 215   # unused under forecast_in_mark, kept for parity
+  forecast_dir: dataset/denmark_data/ecmwf_forecast
+
+  # Training wells: keep well-observed series for stable per-well scalers.
+  # (New / held-out wells bypass this filter.) Lower it to admit more
+  # training wells -> more transfer diversity, at the cost of noisier scalers.
+  min_length: 500
+
+  # Held-out "new" wells. Same fraction+seed every run so the seq_len sweep
+  # and the zero-shot vs fine-tune comparison all use the SAME held-out set.
+  holdout_fraction: 0.1
+  holdout_seed: 42
+  # Honest new-well simulation: a sensor installed ~215 days ago. Their
+  # scaler is fit on, and their forecast origins drawn from, only the first
+  # 215 rows; predictions are scored against the well's later observed GWL.
+  # Bump this (300, 400, ...) to study "more data each day".
+  #holdout_history_days: 215
+
+  train_ratio: 0.7
+  val_ratio: 0.2
+
+  decomp_type: series_decomp
+  checkpoints: ./checkpoints/
+
+  des: Exp
+  task_name: long_term_forecast
+
+  # Model hyperparams identical to gemsdk_tft_dk_daily so seq_len is the
+  # only thing that changes across the sweep.
+  expand: 2
+  d_conv: 4
+  top_k: 5
+  num_kernels: 6
+  d_model: 64
+  n_heads: 8
+  e_layers: 2
+  d_layers: 1
+  d_ff: 256
+  moving_avg: 25
+  factor: 3
+  distil: true
+  dropout: 0.1
+  embed: timeF
+  activation: gelu
+  channel_independence: 1
+  decomp_method: moving_avg
+  use_norm: 1
+  down_sampling_layers: 0
+  down_sampling_window: 1
+  down_sampling_method: avg
+  seg_len: 96
+  p_hidden_dims:
+    - 128
+    - 128
+  p_hidden_layers: 2
+  augmentation_ratio: 0
+
+# Sweep the encoder length x {shift-mode, real-ECMWF}. Cartesian product
+# => 4 seq_len x 2 modes = 8 runs. Shift-mode (dk) = hindcast with known
+# weather; dk_forecast = genuine forward forecast from the ECMWF ensemble.
+combinations:
+  - seq_len:
+      - 30
+      - 60
+      - 90
+      - 215
+    pred_len:
+      - 215
+    dataset_mode:
+      - dk
+      #- dk_forecast

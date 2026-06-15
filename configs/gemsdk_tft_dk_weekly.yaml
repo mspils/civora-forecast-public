@@ -1,0 +1,86 @@
+# DK only, weekly (Monday-anchored), TemporalFusionTransformer.
+# Daily DK data is downsampled to weekly: precipitation/evaporation/runoff/
+# snow sums are summed; everything else averaged (see _DK_ACCUMULATED in
+# gemsdk_main.py). Real forecasts use the same weekly bins (daily ECMWF
+# increments summed over Monday-anchored 7-day windows, restricted to
+# Monday issuances).
+#
+#   python gemsdk_main.py --yaml configs/gemsdk_tft_dk_weekly.yaml
+defaults:
+  model_id: gemsdk_tft_dk_weekly
+  model: TemporalFusionTransformer
+
+  # 31 weeks ~= 217 days, the closest weekly equivalent of the 215-day
+  # horizon. Matched seq_len/pred_len so forecast columns span the full
+  # input window in real-forecast mode.
+  seq_len: 31
+  label_len: 8
+  itr: 1
+  log_dir: logs/gemsdk_tft/dk_weekly
+
+  num_workers: 10
+  train_epochs: 50
+  batch_size: 32
+  patience: 3
+  learning_rate: 0.0001
+  loss: MSE
+  lradj: cosine
+
+  data: GEMSDK
+  root_path: dataset/denmark_data
+  data_path: dynamic
+  target: GWL
+  date_col: date
+  features: MS
+  freq: W
+  diff: false
+
+  # Resampling: "W" auto-promotes to Monday-anchored "W-MON". Per-split
+  # forecast filling avoids cross-split shift leakage.
+  resample: W
+  ext_forecast_length: 31
+  forecast_dir: dataset/denmark_data/ecmwf_forecast
+
+  train_ratio: 0.7
+  val_ratio: 0.2
+
+  decomp_type: series_decomp
+  checkpoints: ./checkpoints/
+
+  des: Exp
+  task_name: long_term_forecast
+
+  expand: 2
+  d_conv: 4
+  top_k: 5
+  num_kernels: 6
+  d_model: 64
+  n_heads: 8
+  e_layers: 2
+  d_layers: 1
+  d_ff: 256
+  moving_avg: 13       # smaller MA window appropriate for weekly data
+  factor: 3
+  distil: true
+  dropout: 0.1
+  embed: timeF
+  activation: gelu
+  channel_independence: 1
+  decomp_method: moving_avg
+  use_norm: 1
+  down_sampling_layers: 0
+  down_sampling_window: 1
+  down_sampling_method: avg
+  seg_len: 16
+  p_hidden_dims:
+    - 128
+    - 128
+  p_hidden_layers: 2
+  augmentation_ratio: 0
+
+combinations:
+  - pred_len:
+      - 31
+    dataset_mode:
+      - dk
+      - dk_forecast

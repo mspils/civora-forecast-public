@@ -1,0 +1,90 @@
+# DK only, daily, TemporalFusionTransformer.
+# Both forecast modes (shift-mode and real ECMWF forecasts) are run via the
+# `combinations` block; each combination becomes its own training run.
+#
+#   python gemsdk_main.py --yaml configs/gemsdk_tft_dk_daily.yaml
+defaults:
+  model_id: gemsdk_tft_dk_daily
+  model: TemporalFusionTransformer
+
+  # Input/output windows. 215-day horizon as requested; seq_len matched so
+  # the forecast columns line up across the full input window in real-
+  # forecast mode (see Dataset_GEMS_Forecast docstring).
+  seq_len: 215
+  label_len: 48
+  itr: 1
+  log_dir: logs/gemsdk_tft/dk_daily
+
+  # General training settings
+  num_workers: 10
+  train_epochs: 50
+  batch_size: 512
+  patience: 3
+  learning_rate: 0.0001
+  loss: MSE
+  lradj: cosine
+
+  # Data (single-source DK; the dispatcher reads `dataset_mode` per
+  # combination to pick shift-mode vs real forecast).
+  data: GEMSDK            # placeholder; overwritten by gemsdk_main per mode
+  root_path: dataset/denmark_data
+  data_path: dynamic
+  target: GWL
+  date_col: date
+  features: MS
+  freq: D
+  diff: false
+  ext_forecast_length: 215
+  forecast_dir: dataset/denmark_data/ecmwf_forecast
+
+  # Drop wells with fewer than 500 daily observations (~1.5 yr). Without
+  # this the default filter (>=10 * (seq_len + pred_len) = 4300 days)
+  # leaves only a handful of DK wells.
+  min_length: 500
+
+  # No leakage: shift-mode forecast columns are filled per train/val/test
+  # slice. Real forecasts come from the netcdf grid and are independent.
+  train_ratio: 0.7
+  val_ratio: 0.2
+
+  decomp_type: series_decomp
+  checkpoints: ./checkpoints/
+
+  des: Exp
+  task_name: long_term_forecast
+
+  # Model hyperparams (consistent with the iTransformer reference config)
+  expand: 2
+  d_conv: 4
+  top_k: 5
+  num_kernels: 6
+  d_model: 64
+  n_heads: 8
+  e_layers: 2
+  d_layers: 1
+  d_ff: 256
+  moving_avg: 25
+  factor: 3
+  distil: true
+  dropout: 0.1
+  embed: timeF
+  activation: gelu
+  channel_independence: 1
+  decomp_method: moving_avg
+  use_norm: 1
+  down_sampling_layers: 0
+  down_sampling_window: 1
+  down_sampling_method: avg
+  seg_len: 96
+  p_hidden_dims:
+    - 128
+    - 128
+  p_hidden_layers: 2
+  augmentation_ratio: 0
+
+combinations:
+  - pred_len:
+      - 215
+    dataset_mode:
+      - dk            # shift-mode forecast columns
+      - dk_forecast   # real per-(R, m) ECMWF forecasts

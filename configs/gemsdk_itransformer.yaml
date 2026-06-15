@@ -1,0 +1,80 @@
+# python gemsdk_main.py --yaml configs/gemsdk_itransformer.yaml --skip 0
+defaults:
+  model_id: gemsdk_itransformer
+  model: iTransformer
+
+  seq_len: 144
+  label_len: 48
+  itr: 1
+  log_dir: logs/gemsdk/itransformer
+
+  # General training settings
+  num_workers: 10
+  train_epochs: 50
+  batch_size: 64
+  patience: 3
+  learning_rate: 0.0001
+  loss: MSE
+  lradj: cosine
+
+  # Data
+  data: GEMSDK
+  root_path: dataset/denmark_data
+  data_path: dynamic
+  target: GWL
+  date_col: date
+  features: MS
+  freq: D
+  diff: false
+
+  # Per-file split (overridable per combination)
+  train_ratio: 0.7
+  val_ratio: 0.2
+  # train_end: "2021-12-31"   # optional absolute cutoff overriding train_ratio
+
+  decomp_type: series_decomp
+  checkpoints: ./checkpoints/
+
+  # Pretty much constant/irrelevant
+  des: Exp
+  task_name: long_term_forecast
+
+  # Model definitions (most are not used for every model)
+  expand: 2
+  d_conv: 4
+  top_k: 5
+  num_kernels: 6
+  d_model: 64
+  n_heads: 8
+  e_layers: 2
+  d_layers: 1
+  d_ff: 256
+  moving_avg: 25
+  factor: 3
+  distil: true
+  dropout: 0.1
+  embed: timeF
+  activation: gelu
+  channel_independence: 1
+  decomp_method: moving_avg
+  use_norm: 1
+  down_sampling_layers: 0
+  down_sampling_window: 1
+  down_sampling_method: avg
+  seg_len: 96
+
+  # de-stationary projector params
+  p_hidden_dims:
+    - 128
+    - 128
+  p_hidden_layers: 2
+
+  augmentation_ratio: 0
+
+combinations:
+  - pred_len:
+      - 96
+    data_settings:
+      - data: GEMSDK
+        root_path: dataset/denmark_data
+        data_path: dynamic
