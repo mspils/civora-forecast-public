@@ -44,7 +44,12 @@ import pandas as pd
 import forecastlib.utils.metrics as mt
 from forecastlib.data_provider.data_module import CustomDataModule
 from forecastlib.utils.tools import load_model_settings
-from gemsdk_main import _Dataset_GEMS_DK_Forecast, random_holdout_wells
+from gemsdk_main import (
+    _Dataset_GEMS_DK_Forecast,
+    _Dataset_GEMS_DK_GER_Forecast,
+    _Dataset_GEMS_GER_Forecast,
+    random_holdout_wells,
+)
 from lightning_module import LightningModule_GEMS, predict_per_member
 
 DEFAULT_METRICS = ["mae", "rmse", "r2", "nse", "bias"]
@@ -76,14 +81,31 @@ def resolve_holdout_wells(args):
     )
 
 
-def build_forecast_set(run_dir, flag="test", full_series=False, device=None):
+def forecast_class_for(run_dir, device=None):
+    """Pick the real-ECMWF-forecast dataset class matching how the run was
+    trained, inferred from the saved ``args.data`` class name. So DK runs get
+    ``_Dataset_GEMS_DK_Forecast``, GER runs ``_Dataset_GEMS_GER_Forecast`` (its
+    train pass uses shift-mode so the per-well scalers fit on the full pre-2013
+    range), and combined runs ``_Dataset_GEMS_DK_GER_Forecast``."""
+    name = str(load_model_settings(Path(run_dir), device).data)
+    has_dk, has_ger = "DK" in name, "GER" in name
+    if has_dk and has_ger:
+        return _Dataset_GEMS_DK_GER_Forecast
+    if has_ger:
+        return _Dataset_GEMS_GER_Forecast
+    return _Dataset_GEMS_DK_Forecast
+
+
+def build_forecast_set(run_dir, flag="test", full_series=False, device=None, forecast_cls=None):
     """Rebuild the data side from the checkpoint via ``CustomDataModule`` and
     return the real-ECMWF-forecast dataset for ``flag`` (default "test").
 
-    ``dataset_class=_Dataset_GEMS_DK_Forecast`` makes ``setup`` build all three
-    splits as forecast datasets: the train pass fits the per-well scalers (the
-    base ``__read_data__`` runs before the forecast windows are laid down), and
-    val/test become the ECMWF-forecast sets ``predict_per_member`` needs.
+    The real-forecast dataset class is auto-detected from the run's saved
+    ``args.data`` (DK / GER / combined) via :func:`forecast_class_for`, unless
+    ``forecast_cls`` is given. Passing it as ``dataset_class`` makes ``setup``
+    build all three splits accordingly: the train pass fits the per-well scalers
+    (the base ``__read_data__`` runs before the forecast windows are laid down),
+    and val/test become the ECMWF-forecast sets ``predict_per_member`` needs.
     ``CustomDataModule`` also restores ``args`` and sets ``timeenc`` from
     ``embed`` - the value the model never saves. ``dataset_class=`` is required
     because the saved ``args.data`` is the class *name*, absent from
@@ -106,16 +128,18 @@ def build_forecast_set(run_dir, flag="test", full_series=False, device=None):
     agree.
     """
     run_dir = Path(run_dir)
+    if forecast_cls is None:
+        forecast_cls = forecast_class_for(run_dir, device=device)
     if not full_series:
         # Canonical path: from_disk handles device + dataset_class for us.
         dm = CustomDataModule.from_disk(
-            run_dir, device=device, dataset_class=_Dataset_GEMS_DK_Forecast)
+            run_dir, device=device, dataset_class=forecast_cls)
     else:
         # from_disk has no hook for the extra eval_full_series flag, so mirror
         # its load_model_settings + load_from_checkpoint path and set the
         # attribute on args before setup() builds the datasets.
         dm_args = load_model_settings(run_dir, device)
-        dm_args.data = _Dataset_GEMS_DK_Forecast
+        dm_args.data = forecast_cls
         dm_args.eval_full_series = True
         checkpoint_path = next((run_dir / "checkpoints").iterdir())
         dm = CustomDataModule.load_from_checkpoint(

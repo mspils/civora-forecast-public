@@ -16,7 +16,7 @@ from torch.utils.data import Dataset
 
 from forecastlib.utils.timefeatures import get_data_stamp, time_features, time_features_from_frequency_str
 
-#in bot sets, and look reasonable
+#in both sets, and look reasonable
 COLS_REAL = ["DTM20_SL", "DTM20_AS", "DTM20_TRI","DTM20_CI",
  'EU_MOHP_SD_1',
  'EU_MOHP_SD_2',
@@ -201,6 +201,7 @@ class Dataset_GEMS(Dataset):
         resample=None,
         accumulated_cols=None,
         rename=None,
+        unit_scale=None,
         wells=None,
         min_length=None,
         sources=None,
@@ -336,6 +337,7 @@ class Dataset_GEMS(Dataset):
                 "accumulated_cols": accumulated_cols,
                 "dynamic_cols": dynamic_cols,
                 "rename": rename,
+                "unit_scale": unit_scale,
             }]
         self._sources = [self._normalize_source(s) for s in sources]
 
@@ -412,6 +414,10 @@ class Dataset_GEMS(Dataset):
             out["dynamic_cols"] = list(out["dynamic_cols"])
         if out.get("rename") is not None:
             out["rename"] = dict(out["rename"])
+        # {canonical_col: factor} applied to the dynamic data right after the
+        # rename, to harmonise units/sign across sources (e.g. GER HYRAS mm and
+        # DWD positive-mm evapotranspiration -> ERA5/ECMWF negative meters).
+        out["unit_scale"] = dict(out.get("unit_scale") or {})
         return out
 
     # ------------------------------------------------------------------
@@ -638,6 +644,7 @@ class Dataset_GEMS(Dataset):
                 self.resample,
                 tuple(src.get("accumulated_cols") or ()),
                 tuple(sorted((src.get("rename") or {}).items())),
+                tuple(sorted((src.get("unit_scale") or {}).items())),
             )
             if well_key in well_cache:
                 cached = well_cache[well_key]
@@ -666,6 +673,15 @@ class Dataset_GEMS(Dataset):
                 # uses the canonical names).
                 if src.get("rename"):
                     df_raw = df_raw.rename(columns=src["rename"])
+
+                # Per-source unit/sign harmonisation, on canonical (post-rename)
+                # names. Keeps each source's measured pr/evap on the SAME scale
+                # and sign as the ERA5/ECMWF netcdf, so the per-well scalers and
+                # the real-forecast injection in Dataset_GEMS_Forecast line up
+                # (e.g. GER: pr mm->m x1e-3; DWD evap +mm -> ERA5 -m x-1e-3).
+                for col, factor in (src.get("unit_scale") or {}).items():
+                    if col in df_raw.columns:
+                        df_raw[col] = df_raw[col] * factor
 
                 # Optional resampling (this source's accumulated_cols
                 # decide which columns sum vs. mean).
@@ -1270,3 +1286,328 @@ class Dataset_GEMS_Combined(Dataset_GEMS):
         if not sources:
             raise ValueError("Dataset_GEMS_Combined needs at least one source")
         super().__init__(args, sources=list(sources), **kwargs)
+
+
+# ===========================================================================
+# gems-dk / gems-ger source bundles, dataset-mode registry and run helpers.
+#
+# These were previously defined inline in gemsdk_main.py; they live here so
+# every entrypoint (gemsdk_main.py, main_hyper.py, eval tooling) can build the
+# same source-pinned datasets, sample the same holdout wells, and resolve the
+# real-forecast counterpart of a shift-mode run from one place.
+# ---------------------------------------------------------------------------
+# Canonical dynamic-column names used internally after the per-source rename.
+# DK and GER ship the same physical quantities under different header names;
+# mapping both into a common vocabulary lets the same ``dynamic_cols`` list /
+# model architecture work on either source. (Canonical names roughly follow
+# CF / CMIP6 short names: tas/tasmax/tasmin for temperature, pr for precip,
+# hurs for relative humidity, sf/sm/sdwe for snowfall/melt/depth, sro/ssro
+# for runoff.)
+_DK_RENAME = {
+    "2m_temperature_max":               "tasmax",
+    "2m_temperature_mean":              "tas",
+    "2m_temperature_min":               "tasmin",
+    "total_precipitation_sum":          "pr",
+    "relative_humidity_mean":           "hurs",
+    "evaporation_sum":                  "evap_act",   # ERA5 'e' = actual evap
+    "potential_evaporation_sum":        "evap_pot",
+    "volumetric_soil_water_layer_1_mean": "soil_moist",
+    "soil_temperature_level_1_mean":    "soil_temp",
+    "snowfall_sum":                     "sf",
+    "snowmelt_sum":                     "sm",
+    "snow_depth_mean":                  "sdwe",
+    "runoff_sum":                       "sro",
+    "sub_surface_runoff_sum":           "ssro",
+    # DK-only: surface_runoff_sum (no GER counterpart, leave un-renamed).
+}
+
+_GER_RENAME = {
+    "HYRAS_tasmax":      "tasmax",
+    "HYRAS_tas":         "tas",
+    "HYRAS_tasmin":      "tasmin",
+    "HYRAS_pr":          "pr",
+    "HYRAS_hurs":        "hurs",
+    "DWD_evapo_r":       "evap_act",
+    "DWD_evapo_p":       "evap_pot",
+    "DWD_evapo_fao":     "evap_ref",   # GER-only (FAO reference evap)
+    "DWD_soil_moist":    "soil_moist",
+    "DWD_soil_temp5cm":  "soil_temp",
+    "ERA5_sm":           "sm",
+    "ERA5_sf":           "sf",
+    "ERA5_sdwe":         "sdwe",
+    "ERA5_sro":          "sro",
+    "ERA5_ssro":         "ssro",
+}
+
+# Accumulated (= sum when resampling) canonical columns. evap_ref is in the
+# list too even though it's only present in GER; it's silently ignored on DK.
+_ACCUMULATED_CANONICAL = [
+    "pr", "evap_act", "evap_pot", "evap_ref",
+    "sf", "sm", "sro", "ssro",
+]
+
+_DK_KW = dict(
+    static_filename="static/static_features_dk.csv",
+    static_id_col="ts_id", id_prefix="DK_",
+    file_pattern="DK_*.csv",
+    rename=_DK_RENAME,
+    evap_col="evap_act",         # canonical names (post-rename)
+    precip_col="pr",
+    coord_cols=("lon", "lat"),
+    coord_crs="EPSG:4326",
+    accumulated_cols=_ACCUMULATED_CANONICAL,
+)
+
+# GER fluxes need harmonising to the ERA5/ECMWF convention (DK already matches):
+# HYRAS precip is mm (ERA5/ECMWF is meters) -> x1e-3; DWD evapotranspiration is
+# positive mm whereas ERA5/ECMWF 'e' is negative meters -> x-1e-3. The ERA5_*
+# GER columns (runoff/snow) are already meters, so they're left alone. Applied
+# post-rename on canonical names by Dataset_GEMS. (tas Kelvin-vs-Celsius is a
+# pure offset that per-well z-scaling removes, so it needs no conversion.)
+_GER_UNIT_SCALE = {
+    "pr":       1e-3,    # mm -> m
+    "evap_act": -1e-3,   # +mm -> -m (ERA5/ECMWF downward-flux sign)
+    "evap_pot": -1e-3,
+    "evap_ref": -1e-3,
+}
+
+_GER_KW = dict(
+    static_filename="static/static_features_MW_1toMW_3207.csv",
+    static_id_col="MW_ID", id_prefix="MW_",
+    file_pattern="MW_*.csv",
+    rename=_GER_RENAME,
+    unit_scale=_GER_UNIT_SCALE,
+    evap_col="evap_act",         # canonical (= GER DWD_evapo_r)
+    precip_col="pr",             # canonical (= GER HYRAS_pr)
+    coord_cols=("Easting (EPSG:3035)", "Northing (EPSG:3035)"),
+    coord_crs="EPSG:3035",
+    accumulated_cols=_ACCUMULATED_CANONICAL,
+)
+
+
+def _shared_kwargs(args, source_dynamic_cols_attr=None):
+    """Dataset_GEMS kwargs that come from yaml (with sane defaults)."""
+    extra = dict(ext_forecast_length=getattr(args, "ext_forecast_length", 7))
+    src_specific = getattr(args, source_dynamic_cols_attr, None) if source_dynamic_cols_attr else None
+    dyn = src_specific if src_specific is not None else getattr(args, "dynamic_cols", None)
+    if dyn is not None:
+        extra["dynamic_cols"] = dyn
+    # Optional resampling: yaml passes a pandas freq like "W" (auto-promoted to
+    # Monday-anchored "W-MON" by Dataset_GEMS) or any explicit anchor.
+    resample = getattr(args, "resample", None)
+    if resample is not None:
+        extra["resample"] = resample
+    # Single- / few-well training: yaml gives a list of ts_ids like
+    # ["DK_10"] or ["MW_1", "MW_42"]; all three splits use the same list.
+    wells = getattr(args, "wells", None)
+    if wells is not None:
+        extra["wells"] = wells
+    min_length = getattr(args, "min_length", None)
+    if min_length is not None:
+        extra["min_length"] = min_length
+    return extra
+
+
+class _Dataset_GEMS_DK(Dataset_GEMS):
+    """Dataset_GEMS pinned to the gems-dk source."""
+    def __init__(self, *a, args, **kw):
+        kw_dk = {**_DK_KW, **_shared_kwargs(args, "dynamic_cols_dk"), **kw}
+        super().__init__(*a, args=args, **kw_dk)
+
+
+class _Dataset_GEMS_GER(Dataset_GEMS):
+    """Dataset_GEMS pinned to the gems-ger source."""
+    def __init__(self, *a, args, **kw):
+        kw_ger = {**_GER_KW, **_shared_kwargs(args, "dynamic_cols_ger"), **kw}
+        super().__init__(*a, args=args, **kw_ger)
+
+
+class _Dataset_GEMS_DK_Forecast(Dataset_GEMS_Forecast):
+    """Real-ECMWF-forecast variant pinned to the gems-dk source."""
+    def __init__(self, *a, args, **kw):
+        kw_dk = {**_DK_KW, **_shared_kwargs(args, "dynamic_cols_dk")}
+        kw_dk["forecast_dir"] = getattr(args, "forecast_dir", "dataset/denmark_data/ecmwf_forecast")
+        super().__init__(*a, args=args, **{**kw_dk, **kw})
+
+
+class _Dataset_GEMS_GER_Forecast_Pure(Dataset_GEMS_Forecast):
+    """Real-ECMWF-forecast on gems-ger for **all** splits (train/val/test).
+
+    Generally unusable on its own: gems-ger data starts in 1991 and the
+    forecast files start in 2013, so the train split (~70%) ends before
+    forecast coverage and yields zero issuance-aligned windows. Use the
+    ``ger_forecast`` mode (a mixed variant) instead unless you have a
+    specific reason.
+    """
+    def __init__(self, *a, args, **kw):
+        kw_ger = {**_GER_KW, **_shared_kwargs(args, "dynamic_cols_ger")}
+        kw_ger["forecast_dir"] = getattr(args, "forecast_dir", "dataset/denmark_data/ecmwf_forecast")
+        super().__init__(*a, args=args, **{**kw_ger, **kw})
+
+
+class _Dataset_GEMS_GER_Forecast:
+    """Practical real-forecast mode for gems-ger.
+
+    The forecast files only cover 2013+; with train_ratio ~0.7 the GER
+    train split ends around 2014, so a strict forecast-window filter
+    leaves no train data. This dispatcher uses shift-mode on the train
+    split (so per-well scalers are fit on the full pre-2013 range too)
+    and real forecasts on val/test (where forecast coverage is dense).
+    """
+
+    def __new__(cls, *a, args, flag, **kw):
+        if flag == "train":
+            return _Dataset_GEMS_GER(*a, args=args, flag=flag, **kw)
+        return _Dataset_GEMS_GER_Forecast_Pure(*a, args=args, flag=flag, **kw)
+
+
+def _build_combined_sources(args):
+    """Construct the (DK, GER) source-config dicts for Dataset_GEMS_Combined.
+
+    Roots/data paths come from yaml (``gems_dk_root`` / ``gems_ger_root`` /
+    ``gems_dk_data`` / ``gems_ger_data``). The fixed per-source schema
+    (file pattern, evap/precip col names, coord CRS, accumulated cols)
+    comes from the ``_DK_KW`` / ``_GER_KW`` bundles defined above. Per-
+    source ``dynamic_cols`` come from ``dynamic_cols_dk`` / ``dynamic_cols_ger``
+    on yaml; both must give the same final column count so seq_x has a
+    uniform width across batches.
+    """
+    dk_root = getattr(args, "gems_dk_root", "dataset/denmark_data")
+    ger_root = getattr(args, "gems_ger_root", "dataset/GEMS-GER_data")
+    dk_data = getattr(args, "gems_dk_data", "dynamic")
+    ger_data = getattr(args, "gems_ger_data", "dynamic")
+
+    dk_src = dict(_DK_KW, root_path=dk_root, data_path=dk_data,
+                  dynamic_cols=getattr(args, "dynamic_cols_dk", None))
+    ger_src = dict(_GER_KW, root_path=ger_root, data_path=ger_data,
+                   dynamic_cols=getattr(args, "dynamic_cols_ger", None))
+    return [dk_src, ger_src]
+
+
+def _shared_combined_kwargs(args):
+    """Globally-shared kwargs (resample, ext_forecast_length, wells) routed
+    via the args object to the joint dataset constructor."""
+    extra = dict(ext_forecast_length=getattr(args, "ext_forecast_length", 7))
+    resample = getattr(args, "resample", None)
+    if resample is not None:
+        extra["resample"] = resample
+    wells = getattr(args, "wells", None)
+    if wells is not None:
+        extra["wells"] = wells
+    min_length = getattr(args, "min_length", None)
+    if min_length is not None:
+        extra["min_length"] = min_length
+    return extra
+
+
+class _Dataset_GEMS_DK_GER:
+    """Joint DK + GER training (no real forecasts). Categorical encoders
+    and the static scaler are fit on the union of both sources."""
+
+    def __new__(cls, *, args, **kw):
+        sources = _build_combined_sources(args)
+        return Dataset_GEMS_Combined(
+            args, sources=sources, **{**_shared_combined_kwargs(args), **kw}
+        )
+
+
+class _Dataset_GEMS_DK_GER_Forecast:
+    """Joint DK + GER with real ECMWF forecasts on val/test only.
+
+    Train uses shift-mode (so GER's pre-2013 history still contributes to
+    scaler fitting and to the trained model); val/test use real per-(R, m)
+    forecasts. Categorical encoders / static scaler are fit jointly in
+    both halves.
+    """
+
+    def __new__(cls, *, args, flag, **kw):
+        sources = _build_combined_sources(args)
+        shared = _shared_combined_kwargs(args)
+        if flag == "train":
+            return Dataset_GEMS_Combined(args, sources=sources, flag=flag, **{**shared, **kw})
+        forecast_dir = getattr(args, "forecast_dir", "dataset/denmark_data/ecmwf_forecast")
+        return Dataset_GEMS_Forecast(
+            args, sources=sources, forecast_dir=forecast_dir, flag=flag,
+            **{**shared, **kw},
+        )
+
+
+# dataset_mode (yaml) -> dataset class / dispatcher.
+DATASET_MODES = {
+    "dk": _Dataset_GEMS_DK,
+    "ger": _Dataset_GEMS_GER,
+    "dk_forecast": _Dataset_GEMS_DK_Forecast,
+    "ger_forecast": _Dataset_GEMS_GER_Forecast,
+    "combined": _Dataset_GEMS_DK_GER,
+    "combined_forecast": _Dataset_GEMS_DK_GER_Forecast,
+}
+
+
+def make_real_forecast_factory(synth_mode: str, dataset_modes: dict | None = None):
+    """Build the ``real_forecast_factory`` argument for GemsGerCallback.
+
+    Looks up the shift-mode -> real-ECMWF-forecast pairing for the current
+    training run. Returns a callable that takes the (post-infer_args) args
+    object and constructs a flag='test' instance of the real-forecast
+    dataset, or ``None`` if the current run is already a forecast-mode
+    one (then the callback's real-forecast pass is a no-op).
+    """
+    from callbacks import GemsGerCallback  # local import avoids an import cycle
+
+    dataset_modes = dataset_modes if dataset_modes is not None else DATASET_MODES
+    real_mode = GemsGerCallback.SHIFT_TO_REAL.get(synth_mode)
+    if real_mode is None:
+        return None
+    cls = dataset_modes.get(real_mode)
+    if cls is None:
+        return None
+
+    def factory(args):
+        try:
+            return cls(
+                args=args,
+                root_path=getattr(args, "root_path", None),
+                data_path=getattr(args, "data_path", None),
+                size=[args.seq_len, args.label_len, args.pred_len],
+                features=args.features,
+                target=args.target,
+                timeenc=args.timeenc,
+                freq=args.freq,
+                flag="test",
+            )
+        except Exception as e:  # noqa: BLE001
+            print(f"[real-forecast eval] failed to build {real_mode!r} test set: {e!r}")
+            return None
+    return factory
+
+
+def sample_holdout(config):
+    """Sample held-out ('stand-in new') wells from the static file(s) matching
+    the run's ``dataset_mode``, so the same machinery works for DK, GER, or the
+    combined sources. Fraction + seed are config-driven (defaults 0.1 / 42) so
+    every variant holds out the SAME wells; ``random_holdout_wells`` also
+    restricts to wells that actually have a dynamic CSV."""
+    mode = config.get("dataset_mode", "dk")
+    frac = config.get("holdout_fraction", 0.1)
+    seed = config.get("holdout_seed", 42)
+
+    def sample(src_kw, root, data_path):
+        return random_holdout_wells(
+            src_kw["static_filename"], fraction=frac, seed=seed,
+            static_id_col=src_kw["static_id_col"], id_prefix=src_kw["id_prefix"],
+            root_path=root, data_path=data_path,
+        )
+
+    if mode in ("dk", "dk_forecast"):
+        return sample(_DK_KW, config.get("root_path", "dataset/denmark_data"),
+                      config.get("data_path", "dynamic"))
+    if mode in ("ger", "ger_forecast"):
+        return sample(_GER_KW, config.get("root_path", "dataset/GEMS-GER_data"),
+                      config.get("data_path", "dynamic"))
+    if mode in ("combined", "combined_forecast"):
+        dk = sample(_DK_KW, config.get("gems_dk_root", "dataset/denmark_data"),
+                    config.get("gems_dk_data", "dynamic"))
+        ger = sample(_GER_KW, config.get("gems_ger_root", "dataset/GEMS-GER_data"),
+                     config.get("gems_ger_data", "dynamic"))
+        return dk + ger
+    return []

@@ -7,7 +7,11 @@ real-forecast comparison, per-well un-scaling) and to
 forecastlib stays an unmodified dependency.
 """
 
+from pathlib import Path
+
 import lightning.pytorch as pl
+import numpy as np
+import pandas as pd
 import torch
 from lightning.pytorch.callbacks import Callback, TQDMProgressBar
 from torch.utils.data import DataLoader
@@ -47,7 +51,8 @@ class GemsGerCallback(Callback):
         "combined": "combined_forecast",
     }
 
-    def __init__(self, chosen_metrics=None, real_forecast_factory=None) -> None:
+    def __init__(self, chosen_metrics=None, real_forecast_factory=None,
+                 eval_subsets=("train", "val", "test"), per_location=True) -> None:
         """Args:
             chosen_metrics: names of metrics to compute (default:
                 mae / rmse / r2 / nse / bias).
@@ -56,12 +61,20 @@ class GemsGerCallback(Callback):
                 pipeline on that dataset after the standard train/val/test
                 pass, logging metrics under the ``realfc_test_*`` prefix
                 with per-location keys.
+            eval_subsets: which of train / val / test to predict and score.
+                Restrict it (e.g. ``("val",)``) for cheap HPO trials where
+                only the validation metric is needed.
+            per_location: when True, the test subset additionally logs
+                per-well ``test_<metric>_<ts_id>`` entries (and holdout/seen
+                splits). Set False to skip that potentially huge breakdown.
         """
         super().__init__()
         default_metrics = ["mae", "rmse","nse","mape","wape"]
         chosen_metrics = chosen_metrics or default_metrics
         self.chosen_metrics = mt.get_metric_dict(chosen_metrics)
         self.real_forecast_factory = real_forecast_factory
+        self.eval_subsets = tuple(eval_subsets)
+        self.per_location = per_location
 
     def on_train_start(self, trainer, pl_module) -> None:
         pl_module.logger.log_hyperparams(pl_module.hparams)
@@ -140,18 +153,47 @@ class GemsGerCallback(Callback):
             last = cut_off
         return pred_out, true_out
 
-    def _record_metrics(self, metric_dict, prefix, pred, true, dataset, per_location):
+    def _record_metrics(self, metric_dict, prefix, pred, true, dataset, per_location,
+                        agg_keys=None):
         """Compute every chosen metric on (true, pred) and store under
         ``{prefix}_{metric}``; additionally record per-location entries
         ``{prefix}_{metric}_{ts_id}`` when ``per_location`` is True and
-        the dataset exposes cutoffs / mw_list (Dataset_GEMS-style)."""
+        the dataset exposes cutoffs / mw_list (Dataset_GEMS-style).
+
+        When the dataset designates holdout wells, an extra aggregate over
+        only those wells is recorded under ``{prefix}_holdout_{metric}`` (and
+        the complementary in-sample wells under ``{prefix}_seen_{metric}``)."""
         has_locations = (
             per_location
             and hasattr(dataset, "cutoffs")
             and hasattr(dataset, "mw_list")
         )
+
+        # Indices (into the sample axis) of holdout vs seen wells, so we can
+        # compute a separate aggregate for the held-out wells when present.
+        holdout_wells = getattr(dataset, "holdout_wells", None) or set()
+        holdout_idx, seen_idx = [], []
+        if has_locations and holdout_wells:
+            last = 0
+            for cut_off, mw_id in zip(dataset.cutoffs[1:], dataset.mw_list, strict=False):
+                target = holdout_idx if mw_id in holdout_wells else seen_idx
+                target.append(torch.arange(last, cut_off))
+                last = cut_off
+        holdout_idx = torch.cat(holdout_idx) if holdout_idx else None
+        seen_idx = torch.cat(seen_idx) if seen_idx else None
+
         for m_name, m_function in self.chosen_metrics.items():
-            metric_dict[f"{prefix}_{m_name}"] = m_function(true, pred)
+            agg_key = f"{prefix}_{m_name}"
+            metric_dict[agg_key] = m_function(true, pred)
+            if agg_keys is not None:
+                agg_keys.add(agg_key)
+            for split, idx in (("holdout", holdout_idx), ("seen", seen_idx)):
+                if idx is None:
+                    continue
+                split_key = f"{prefix}_{split}_{m_name}"
+                metric_dict[split_key] = m_function(true[idx], pred[idx])
+                if agg_keys is not None:
+                    agg_keys.add(split_key)
             if has_locations:
                 last = 0
                 for cut_off, mw_id in zip(dataset.cutoffs[1:], dataset.mw_list, strict=False):
@@ -159,6 +201,87 @@ class GemsGerCallback(Callback):
                         true[last:cut_off], pred[last:cut_off]
                     )
                     last = cut_off
+
+    def _record_envelope_metrics(self, metric_dict, prefix, pred, true, dataset,
+                                 pred_len, agg_keys=None):
+        """Ensemble-envelope coverage for the real-forecast set: the share of
+        observations falling within the [min, max] range spanned by the ECMWF
+        ensemble members, per forecast step.
+
+        Rather than predict a second time, this reuses the (already unscaled)
+        predictions from the standard pass. ``_predict`` iterates the dataset
+        with ``shuffle=False``, so sample ``i`` maps deterministically to a
+        ``(ts_id, forecast_origin, member)`` triple via ``mw_list`` and each
+        well's ``window_starts`` - the same walk ``predict_per_member`` does.
+        Grouping the matched forecasts by (well, origin, step) collapses the
+        member dimension into a min/max envelope and checks the observation
+        against it.
+
+        Recorded under ``{prefix}_in_envelope`` plus per-well entries and
+        holdout/seen splits, in the same length-``pred_len`` layout as the
+        other metrics (index = forecast step 1..pred_len). Returns early if
+        the dataset isn't a forecast set (no ``_issuance_dates`` / per-member
+        ``window_starts``)."""
+        if not (hasattr(dataset, "_issuance_dates") and hasattr(dataset, "well_data")):
+            return
+
+        # Reconstruct the per-sample (ts_id, origin, member) triples in the
+        # exact order _predict emitted them.
+        issuance = pd.to_datetime(dataset._issuance_dates).to_numpy()
+        ts_ids, origins, members = [], [], []
+        for ts_id in dataset.mw_list:
+            for (_s_begin, r_idx, m_idx) in dataset.well_data[ts_id]["window_starts"]:
+                ts_ids.append(ts_id)
+                origins.append(issuance[r_idx])
+                members.append(int(m_idx))
+
+        pred_np = pred.detach().cpu().numpy()
+        true_np = true.detach().cpu().numpy()
+        n_samples = pred_np.shape[0]
+        if n_samples != len(ts_ids):
+            raise ValueError(
+                f"{prefix}: {n_samples} predicted samples but reconstructed "
+                f"{len(ts_ids)} from window_starts; ordering assumption broken."
+            )
+
+        long = pd.DataFrame({
+            "ts_id": np.repeat(ts_ids, pred_len),
+            "origin": np.repeat(np.asarray(origins, dtype="datetime64[ns]"), pred_len),
+            "step": np.tile(np.arange(1, pred_len + 1), n_samples),
+            "pred": pred_np.ravel(),
+            "true": true_np.ravel(),
+        })
+        # One row per (well, origin, step); collapse members into an envelope.
+        env = long.groupby(["ts_id", "origin", "step"], sort=False).agg(
+            pred_min=("pred", "min"), pred_max=("pred", "max"), true=("true", "first"),
+        )
+        env["in_envelope"] = (
+            (env["true"] >= env["pred_min"]) & (env["true"] <= env["pred_max"])
+        ).astype(float)
+        env = env["in_envelope"]
+
+        steps = pd.RangeIndex(1, pred_len + 1, name="step")
+
+        def coverage(series):
+            return series.groupby(level="step").mean().reindex(steps).to_numpy()
+
+        agg_key = f"{prefix}_in_envelope"
+        metric_dict[agg_key] = coverage(env)
+        if agg_keys is not None:
+            agg_keys.add(agg_key)
+
+        holdout_wells = getattr(dataset, "holdout_wells", None) or set()
+        if holdout_wells:
+            is_holdout = env.index.get_level_values("ts_id").isin(holdout_wells)
+            for split, mask in (("holdout", is_holdout), ("seen", ~is_holdout)):
+                if mask.any():
+                    split_key = f"{prefix}_{split}_in_envelope"
+                    metric_dict[split_key] = coverage(env[mask])
+                    if agg_keys is not None:
+                        agg_keys.add(split_key)
+
+        for ts_id, sub in env.groupby(level="ts_id"):
+            metric_dict[f"{prefix}_in_envelope_{ts_id}"] = coverage(sub)
 
     def _resolve_real_forecast_dataset(self, trainer):
         """Build (or fetch) the real-forecast test set if applicable.
@@ -215,7 +338,9 @@ class GemsGerCallback(Callback):
         target_idx = self._target_scalar_index(pl_module)
 
         metric_dict = {}
-        loaders = {"train": train_loader, "val": val_loader, "test": test_loader}
+        agg_keys = set()
+        all_loaders = {"train": train_loader, "val": val_loader, "test": test_loader}
+        loaders = {name: all_loaders[name] for name in self.eval_subsets}
         for subset_name, dataloader in loaders.items():
             pred, true = self._predict(trainer2, model, dataloader)
             # LightningModule_GEMS returns per-well z-scored values; undo
@@ -224,7 +349,8 @@ class GemsGerCallback(Callback):
             self._record_metrics(
                 metric_dict, prefix=subset_name,
                 pred=pred, true=true, dataset=dataloader.dataset,
-                per_location=(subset_name == "test"),
+                per_location=(subset_name == "test" and self.per_location),
+                agg_keys=agg_keys,
             )
 
         # Optional second pass: evaluate the trained model on the real-
@@ -245,10 +371,41 @@ class GemsGerCallback(Callback):
                 metric_dict, prefix="realfc_test",
                 pred=pred, true=true, dataset=real_test_set,
                 per_location=True,
+                agg_keys=agg_keys,
+            )
+            # Ensemble-envelope coverage, reusing the predictions just computed
+            # (members are matched back by well/origin, no second pass).
+            self._record_envelope_metrics(
+                metric_dict, prefix="realfc_test",
+                pred=pred, true=true, dataset=real_test_set,
+                pred_len=pl_module.hparams.pred_len,
+                agg_keys=agg_keys,
             )
 
         print("Saving metrics")
+        # metric_dict has ~32k keys (per-location entries dominate), each a
+        # length-pred_len tensor. Logging these as TensorBoard scalars means
+        # one distinct tag per key -> a tag explosion TB handles very poorly.
+        # Dump them as a single columnar parquet table instead (rows = horizon
+        # step, cols = metric key); orders of magnitude faster to write & read.
+        df = pd.DataFrame(
+            {
+                k: (v.detach().cpu().numpy() if torch.is_tensor(v) else v)
+                for k, v in metric_dict.items()
+            }
+        )
+        df.index = range(1, pl_module.hparams.pred_len + 1)
+        df.index.name = "horizon"
+
+        out = Path(trainer.logger.log_dir) / "metrics.parquet"
+        df.to_parquet(out)
+        print(f"Saved {df.shape[1]} metrics x {df.shape[0]} horizons -> {out}")
+
+        # Send only the aggregate (non per-location) metrics to TensorBoard so
+        # they stay glanceable in the UI without the per-location tag explosion.
         for i in range(pl_module.hparams.pred_len):
-            trainer.logger.log_metrics({k: v[i].item() for k, v in metric_dict.items()}, step=i + 1)
+            trainer.logger.log_metrics(
+                {k: metric_dict[k][i].item() for k in agg_keys}, step=i + 1
+            )
 
         self.metric_dict = metric_dict
