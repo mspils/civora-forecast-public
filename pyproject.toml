@@ -7,6 +7,7 @@ requires-python = ">=3.13"
 dependencies = [
     "dask>=2026.3.0",
     "dotenv>=0.9.9",
+    "fiona>=1.10.1",
     "ecmwf-datastores-client>=0.5.1",
     "folium>=0.20.0",
     "geopandas>=1.1.3",
