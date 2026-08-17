@@ -24,11 +24,18 @@ dependencies = [
     "xarray>=2026.4.0",
     "forecastlib[poseidon]",
     "ecmwf-opendata>=0.3.29",
+    "optuna>=4.8.0",
+    "optuna-integration>=4.9.0",
+    "optuna-dashboard>=0.20.0",
+    "stats>=0.1.2a0",
 ]
 
 [project.optional-dependencies]
 dev = [
     "optuna>=4.8.0",
+    "pytest>=9.1.1",
+    "tensorboard>=2.20.0",
+    "torch-tb-profiler>=0.4.3",
 ]
 
 [tool.uv.sources]

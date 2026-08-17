@@ -11,12 +11,13 @@ import argparse
 from pathlib import Path
 import yaml
 import optuna
+from optuna.integration import PyTorchLightningPruningCallback
 import torch
 from lightning.pytorch.callbacks import TQDMProgressBar, EarlyStopping, ModelCheckpoint
 from lightning.pytorch.loggers import TensorBoardLogger
 from lightning.pytorch import Trainer, seed_everything
 
-from forecastlib.utils.tools import ConfigTracker, setup_gpu_args, parse_yaml_combinations, group_configs_by_data_and_model
+from forecastlib.utils.tools import ConfigTracker, setup_gpu_args, parse_yaml_combinations
 from forecastlib.data_provider.data_module import CustomDataModule
 
 from dataset import DATASET_MODES, make_real_forecast_factory, sample_holdout
@@ -24,7 +25,7 @@ from callbacks import GemsGerCallback
 from lightning_module import LightningModule_GEMS
 
 MONITOR = "val_loss"
-PREFERED_GPU = 0
+PREFERED_GPU = 2
 
 
 def mode_tag(cfg):
@@ -37,24 +38,55 @@ def mode_tag(cfg):
     data_path = cfg.get("data_path")
     return data_path.split(".")[0] if data_path else mode
 
-def get_model_specific_search_space(trial, model_name, base_config):
+
+class _Namespaced:
+    """Trial proxy that prefixes every suggested parameter name with the model
+    name (e.g. ``Autoformer/d_model``).
+
+    TPE builds its density for a parameter only from past trials that contain
+    that parameter *name*, so namespacing keeps each model's identically-named
+    but differently-meaning hyperparameters in separate densities - while the
+    returned ``config`` still uses the bare names the model expects. Non-suggest
+    attributes (report / should_prune / set_user_attr) pass straight through."""
+
+    def __init__(self, trial, prefix):
+        self._trial = trial
+        self._prefix = prefix
+
+    def __getattr__(self, attr):
+        target = getattr(self._trial, attr)
+        if attr.startswith("suggest_"):
+            def wrapped(name, *a, **kw):
+                return target(f"{self._prefix}/{name}", *a, **kw)
+            return wrapped
+        return target
+
+
+def get_model_specific_search_space(trial, model_name, seq_len=None):
     """
     Returns model-specific hyperparameter search space.
 
     Args:
         trial: Optuna trial object
         model_name: str, name of the model architecture
-        base_config: dict, base configuration
+        seq_len: int, encoder length - only needed to bound WPMixer's patch_len
 
     Returns:
         dict with model-specific hyperparameter suggestions
     """
     config = {}
 
-    # Common hyperparameters for all models
+    # Common hyperparameters for all models - kept *global* (un-namespaced) so
+    # TPE pools their observations across every model: lr / dropout mean the
+    # same thing everywhere.
     config['learning_rate'] = trial.suggest_loguniform('learning_rate', 1e-5, 1e-3)
     #config['batch_size'] = int(trial.suggest_categorical('batch_size', [128, 256]))
     config['dropout'] = trial.suggest_uniform('dropout', 0.0, 0.5)
+
+    # Everything below is architecture-specific, so suggest it under a
+    # per-model namespace (Autoformer/d_model vs LSTM/d_model, ...). One trial
+    # only ever enters a single branch, so there's no name clash within a trial.
+    trial = _Namespaced(trial, model_name)
 
     # Model-specific search spaces
     transformer_models = ['Transformer', 'Informer', 'Autoformer', 'FEDformer',
@@ -91,7 +123,7 @@ def get_model_specific_search_space(trial, model_name, base_config):
 
     elif model_name in transformer_models or model_name in attention_models:
         # Transformer-based models with attention
-        config['d_model'] = int(trial.suggest_categorical('d_model', [64, 128, 256, 512]))
+        config['d_model'] = int(trial.suggest_categorical('d_model', [64, 128, 256]))
         config['n_heads'] = int(trial.suggest_categorical('n_heads', [2, 4, 8]))
         config['e_layers'] = int(trial.suggest_int('e_layers', 1, 4))
         if model_name == "ETSformer":
@@ -139,7 +171,7 @@ def get_model_specific_search_space(trial, model_name, base_config):
         config['dfactor'] = trial.suggest_int('dfactor', 3, 8)  # expansion factor for embedding mixer
         config['wavelet'] = trial.suggest_categorical('wavelet', ['db2','db3','bior3.1'])#'db4', 'haar', 'sym2'])
         config['level'] = int(trial.suggest_int('level', 1, 3))  # decomposition level
-        temp = base_config["seq_len"]
+        temp = seq_len
 #        self.patch_num = int((self.input_seq - self.patch_len) / self.patch_stride + 2) This part of WPMixer needs a restraint
         for _ in range(config['level']):
             temp = int(temp/2 +2)
@@ -159,10 +191,6 @@ def get_model_specific_search_space(trial, model_name, base_config):
         config['e_layers'] = int(trial.suggest_int('e_layers', 1, 3))
         config['d_layers'] = int(trial.suggest_int('d_layers', 0, 2))
 
-    # Differencing parameter (model-independent)
-    if 'diff' not in config:
-        config['diff'] = trial.suggest_categorical('diff', [True, False])
-
     return config
 
 
@@ -173,7 +201,6 @@ def parse_args():
     parser.add_argument('--storage', type=str, default="sqlite:///logs/optuna/optuna_main.db", help='Optuna storage (e.g. sqlite:///example.db)')
     #parser.add_argument('--study-name', type=str, default='hyper_study', help='Optuna study name')
     parser.add_argument('--seed', type=int, default=42, help='Random seed')
-    parser.add_argument('--skip', type=int, default=0, help='How many dataset/model combinations to skip')
     return parser.parse_args()
 
 
@@ -181,9 +208,13 @@ def objective(trial, base_config, args):
     # Copy base config and sample hyperparameters
     config = base_config.copy()
 
-    # Get model-specific hyperparameter search space
-    model_name = config.get('model', 'LSTM')
-    hyperparams = get_model_specific_search_space(trial, model_name, config)
+    # Let TPE pick the architecture from the allowed list, then sample that
+    # model's (namespaced) hyperparameters. ``model`` is a global categorical
+    # so its choice is optimised jointly across trials.
+    allowed_models = config.get('models') or [config.get('model', 'LSTM')]
+    model_name = trial.suggest_categorical('model', allowed_models)
+    config['model'] = model_name
+    hyperparams = get_model_specific_search_space(trial, model_name, config.get('seq_len'))
     config.update(hyperparams)
 
 
@@ -215,10 +246,15 @@ def objective(trial, base_config, args):
         eval_subsets=("train", "val", "test") if full_eval else ("val",),
         per_location=full_eval,
     )
+    # Report MONITOR each validation epoch to the trial; the study-scoped
+    # MedianPruner then compares this trajectory against *all* trials in the
+    # study - i.e. across the other models too - and prunes hopeless ones.
+    pruning_cb = PyTorchLightningPruningCallback(trial, monitor=MONITOR)
     callbacks = [checkpoint_cb,
                  EarlyStopping(monitor=MONITOR, mode='min', patience=config.patience),
                  TQDMProgressBar(refresh_rate=20, process_position=0),
-                 my_callback
+                 my_callback,
+                 pruning_cb,
                  ]
 
     # Build data module and infer args
@@ -280,77 +316,43 @@ def main():
 
     #seed_everything(args.seed, workers=True)
 
-    # Check if yaml has combinations section (like main_yaml.py)
-    if 'combinations' in full:
-        # Parse all combinations and group by (data_path, model)
-        all_configs = parse_yaml_combinations(args.yaml)
-        grouped_configs = group_configs_by_data_and_model(all_configs)
+    # One dataset per run -> a single study. TPE picks the architecture from the
+    # allowed model list (yaml ``models:``; otherwise the distinct models a
+    # ``combinations`` section enumerates; otherwise the single ``model``).
+    allowed_models = base_config.get("models")
+    if not allowed_models and "combinations" in full:
+        allowed_models = []
+        for cfg in parse_yaml_combinations(args.yaml):
+            m = cfg.get("model")
+            if m and m not in allowed_models:
+                allowed_models.append(m)
+    if not allowed_models:
+        allowed_models = [base_config.get("model", "LSTM")]
+    base_config["models"] = allowed_models
 
-        print(f"Found {len(grouped_configs)} unique (data_path, model) combinations")
+    tag = mode_tag(base_config)
+    base_config["log_dir"] = str(Path(base_config["log_dir"]) / tag)
+    study_name = base_config.get("study_name", f"hyper_{tag.replace('.', '_').replace('/', '_')}")
+    print(f"=== Optimizing {study_name} | models={allowed_models} ===")
 
-        # Create and optimize a separate study for each (data_path, model) pair
-        i = 0
+    study = optuna.create_study(
+        direction='minimize',
+        study_name=study_name,
+        storage=args.storage,
+        load_if_exists=True,
+        # multivariate+group lets TPE model the conditional, per-model namespaced
+        # search space jointly. The MedianPruner is study-scoped, so its
+        # intermediate-value comparison pools all trials -> pruning across models.
+        sampler=optuna.samplers.TPESampler(multivariate=True, group=True),#seed=args.seed
+        pruner=optuna.pruners.MedianPruner(),
+    )
 
-        for (data_path, model), configs in grouped_configs.items():
-            i+=1
-            if i <= args.skip:
-                pass
-            else:
-                # Use first config as base for this group
-                group_config = base_config.copy()
-                group_config.update(configs[0])#TODO why 0?
-                tag = mode_tag(group_config)
-                group_config["log_dir"] = Path(group_config["log_dir"]) / tag / group_config["model"]
+    study.optimize(lambda trial: objective(trial, base_config, args), n_trials=args.trials)
 
+    best = study.best_trial
+    print('Best trial:', best.number, 'value:', best.value)
+    print('Params:', best.params)
 
-                # Create study name based on the source tag and model
-                study_name = f"hyper_{tag.replace('.', '_').replace('/', '_')}_{model}"
-                print(f"\n=== Optimizing {study_name} ===")
-
-                # Create study for this specific combination
-                study = optuna.create_study(
-                    direction='minimize',
-                    study_name=study_name,
-                    storage=args.storage,
-                    load_if_exists=True,
-                    sampler=optuna.samplers.TPESampler(seed=args.seed),
-                    pruner=optuna.pruners.MedianPruner()
-                )
-
-                # Wrap objective to pass this group's config
-                func = lambda trial, cfg=group_config: objective(trial, cfg, args)
-
-                # Optimize
-                study.optimize(func, n_trials=args.trials)
-
-                # Print best result for this study
-                best = study.best_trial
-                print(f'Best trial: {best.number}, value: {best.value}')
-                print('Params:')
-
-    else:
-        # Single study mode (backward compatible with original behavior)
-        base_config["log_dir"] = str(Path(base_config["log_dir"]) / mode_tag(base_config))
-        study_name = base_config.get("study_name", "default")
-        print(f"=== Optimizing single study: {study_name} ===")
-
-        study = optuna.create_study(
-            direction='minimize',
-            study_name=study_name,
-            storage=args.storage,
-            load_if_exists=True,
-            sampler=optuna.samplers.TPESampler(seed=args.seed),
-            pruner=optuna.pruners.MedianPruner()
-        )
-
-        # Wrap objective to pass fixed args
-        func = lambda trial: objective(trial, base_config, args)
-
-        study.optimize(func, n_trials=args.trials)
-
-        best = study.best_trial
-        print('Best trial:', best.number, ' value:', best.value)
-        print('Params:')
 
 if __name__ == '__main__':
     main()
