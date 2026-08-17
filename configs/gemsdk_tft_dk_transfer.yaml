@@ -22,7 +22,7 @@ defaults:
   # seq_len is swept below; label_len kept small so it stays <= the
   # shortest swept seq_len (30). pred_len matched to the ECMWF horizon.
   seq_len: 60
-  label_len: 14
+  label_len: 30
   itr: 1
   log_dir: logs/gemsdk_tft/dk_transfer
 
@@ -107,8 +107,8 @@ defaults:
 # weather; dk_forecast = genuine forward forecast from the ECMWF ensemble.
 combinations:
   - seq_len:
-      - 30
-      - 60
+      #- 30
+      #- 60
       - 90
       - 215
     pred_len:

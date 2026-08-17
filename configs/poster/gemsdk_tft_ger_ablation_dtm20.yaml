@@ -1,0 +1,160 @@
+# GER only, WEEKLY, TemporalFusionTransformer -- DTM20 STATIC ABLATION.
+#
+# Question: do the four DEM-derived static features (DTM20_SL / _AS / _TRI /
+# _CI) carry any usable signal? Motivated by the Husum harmonization: the
+# GEMS-GER values (DGM20-derived) can't be reproduced from CopDEM+SAGA
+# (r < 0.35 on the 137 SH wells; slope is pinned at ~pi/2 in the DK/CopDEM
+# recipe), so DK and GER speak different dialects in these columns. If the
+# ablated run matches the full run, the honest fix is to drop them.
+#
+# Two arms, identical in everything (seed 43 via gemsdk_main, same holdout
+# fraction+seed -> same held-out wells, same hyperparams from
+# gemsdk_tft_ger_transfer.yaml) except exclude_static_cols:
+#   gemsdk_tft_ger_dtm20_full     - all 20 static cols (status quo)
+#   gemsdk_tft_ger_dtm20_ablated  - without the four DTM20 cols (16 remain)
+#
+# Compare test_* (and realfc_test_*) metrics between the two runs in
+# tensorboard under logs/gemsdk_tft/ger_ablation_dtm20/.
+#
+#   python gemsdk_main.py --yaml configs/gemsdk_tft_ger_ablation_dtm20.yaml
+defaults:
+  model_id: gemsdk_tft_ger_ablation_dtm20
+  model: TemporalFusionTransformer
+
+  seq_len: 31
+  label_len: 8
+  itr: 1
+  log_dir: logs/poster/ger_ablation_dtm20   # overridden per loss arm below
+
+  num_workers: 10
+  train_epochs: 50
+  batch_size: 512
+  patience: 3
+  learning_rate: 0.0001
+  loss: MSE
+  lradj: cosine
+
+  data: GEMSDK          # placeholder; overwritten by gemsdk_main per mode
+  root_path: dataset/GEMS-GER_data
+  data_path: dynamic
+  target: GWL
+  date_col: date
+  features: MS
+  freq: W
+  diff: false
+
+  # gems-ger is already weekly-on-Mondays; resample: W is a no-op but keeps the
+  # real-forecast variant happy (it requires a Monday anchor).
+  resample: W
+
+  # Same forecast handling as the transfer runs so results carry over.
+  forecast_in_mark: true
+  ext_forecast_length: 30
+  forecast_dir: dataset/denmark_data/ecmwf_forecast
+
+  # How the 2 forecast columns appended to x_mark are embedded. NOT pinned --
+  # SWEPT per arm (per_var vs fused), see `arms:` below and the long note in
+  # gemsdk_tft_ger_transfer.yaml. known_len_extra is set by dataset.py; 'fused'
+  # requires it > 0, i.e. forecast_in_mark: true.
+
+  # GER dynamic feature set, canonical (post-rename) names; excludes GWL_flag.
+  dynamic_cols_ger:
+    - GWL
+    - pr
+    - tas
+    - tasmax
+    - tasmin
+    - hurs
+    - evap_pot
+    - evap_act
+    - soil_moist
+    - soil_temp
+    - sro
+    - ssro
+    - sdwe
+    - sm
+    - sf
+
+  min_length: 100
+
+  # Same held-out wells in both arms (fraction+seed identical).
+  holdout_fraction: 0.1
+  holdout_seed: 42
+
+  train_ratio: 0.7
+  val_ratio: 0.2
+
+  decomp_type: series_decomp
+  checkpoints: ./checkpoints/
+
+  des: Exp
+  task_name: long_term_forecast
+
+  # Model hyperparams identical to gemsdk_tft_ger_transfer.yaml.
+  expand: 2
+  d_conv: 4
+  top_k: 5
+  num_kernels: 6
+  d_model: 64
+  n_heads: 8
+  e_layers: 2
+  d_layers: 1
+  d_ff: 256
+  moving_avg: 13
+  factor: 3
+  distil: true
+  dropout: 0.1
+  embed: timeF
+  activation: gelu
+  channel_independence: 1
+  decomp_method: moving_avg
+  use_norm: 1
+  down_sampling_layers: 0
+  down_sampling_window: 1
+  down_sampling_method: avg
+  seg_len: 16
+  p_hidden_dims:
+    - 128
+    - 128
+  p_hidden_layers: 2
+  augmentation_ratio: 0
+
+# One block, two paired arms via the dict-group mechanism (each dict is
+# unpacked whole, so model_id and exclude_static_cols stay coupled instead
+# of forming a cartesian product).
+combinations:
+  - seq_len:
+      - 31
+    pred_len:
+      - 30
+    dataset_mode:
+      - ger
+    static_ablation:
+      - model_id: gemsdk_tft_ger_dtm20_full
+        exclude_static_cols: []
+      - model_id: gemsdk_tft_ger_dtm20_ablated
+        exclude_static_cols:
+          - DTM20_SL
+          - DTM20_AS
+          - DTM20_TRI
+          - DTM20_CI
+
+    # Arms = loss x known_embed, each pinned to its own log_dir so they don't
+    # interleave as version_N inside one directory. Both axes share ONE group
+    # because both set log_dir; as separate groups the later would silently win.
+    # Rationale for each axis: see gemsdk_tft_ger_transfer.yaml.
+    arms:
+      - loss: MSE
+        known_embed: per_var
+        log_dir: logs/poster/ger_ablation_dtm20/mse_per_var
+      - loss: MSE
+        known_embed: fused
+        log_dir: logs/poster/ger_ablation_dtm20/mse_fused
+      - loss: pinball
+        quantiles: [0.1, 0.5, 0.9]
+        known_embed: per_var
+        log_dir: logs/poster/ger_ablation_dtm20/pinball_per_var
+      - loss: pinball
+        quantiles: [0.1, 0.5, 0.9]
+        known_embed: fused
+        log_dir: logs/poster/ger_ablation_dtm20/pinball_fused

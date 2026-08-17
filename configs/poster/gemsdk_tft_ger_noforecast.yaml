@@ -1,0 +1,214 @@
+# GER only, WEEKLY, TemporalFusionTransformer -- NO-FORECAST CONTROL (R8).
+#
+# Byte-for-byte the R1 config (gemsdk_tft_ger_transfer.yaml) with ONE knob
+# flipped: use_forecasts: false. Everything else -- data, splits, holdout
+# wells and seed, seq_len sweep, model hyperparams, pred_len 30 -- is
+# identical, so any difference in skill is attributable to the weather
+# forecast and nothing else.
+#
+# THE QUESTION: how much does conditioning on a weather forecast actually buy,
+# per forecast horizon? The poster's whole premise is that midterm ECMWF
+# ensembles carry the model past the point where autocorrelation runs out. This
+# run is the control that premise needs. The expected shape: R1 and R8 nearly
+# identical at 1-2 weeks (the aquifer's own memory dominates), R1 pulling ahead
+# where the forecast still has skill, both collapsing to the same climatology
+# at long leads. If R8 matches R1 everywhere, the forecast covariates are
+# decoration and the poster has to say so.
+#
+# WHAT use_forecasts: false DOES (dataset.py): the evaporation_pred /
+# precipitation_pred columns are never created, so known_len_extra becomes 0
+# and x_mark carries only the 2 time columns (vs 4 in R1).
+# forecast_in_mark is kept true below but is inert -- _mark_forecast_cols is
+# (forecast_in_mark AND use_forecasts). The model still sees all 15 measured
+# weather columns for the PAST; it just gets nothing about the future.
+#
+# Verified: seq_x keeps the SAME width as R1 (35 cols). Under R1 the two
+# forecast columns are created and then split back out onto x_mark, so the
+# observed/past branch ends up identical in both runs. The forecast columns in
+# x_mark are therefore the single difference between R1 and R8 -- about as
+# clean as an ablation gets.
+#
+# HOW THIS RUN IS SCORED: against R1 on the shared GER holdout, not on Husum.
+# Both configs use holdout_fraction 0.1 / holdout_seed 42, so they hold out the
+# same ~320 wells and R1 - R8 on that set is the value of the weather forecast.
+#
+# EVAL CAVEAT: no per-horizon curve out of the box. The in-run callback logs
+# pooled and per-well metrics but does not break them down by forecast step;
+# skill-vs-horizon comes from transfer_eval.skill_by_step, and BOTH of its
+# entry points rebuild a Dataset_GEMS_Forecast, which rejects
+# use_forecasts=False (dataset.py:1023). So R8 vs R1 compares aggregates, not
+# the shape of the gap over lead time. poster/PLAN.md Phase 3 has the ~5-line
+# dataset.py change that unlocks the curve, and the reason the guard must be
+# relaxed rather than deleted.
+#
+# The training run itself is unaffected: the callback's real-forecast factory
+# catches the same error, prints it and skips the realfc pass, so test_* and
+# the per-well holdout metrics are produced normally. Only realfc_test_* and
+# the envelope coverage are absent -- correct, since with no forecast input
+# every ensemble member would predict the identical trajectory.
+#
+#   python gemsdk_main.py --yaml configs/poster/gemsdk_tft_ger_noforecast.yaml
+defaults:
+  model_id: gemsdk_tft_ger_noforecast
+  model: TemporalFusionTransformer
+
+  seq_len: 31
+  label_len: 8          # <= shortest swept seq_len (13)
+  itr: 1
+  log_dir: logs/poster/ger_noforecast   # overridden per arm below
+
+  num_workers: 10
+  train_epochs: 50
+  batch_size: 512
+  patience: 3
+  learning_rate: 0.0001
+  loss: MSE
+  lradj: cosine
+
+  data: GEMSDK          # placeholder; overwritten by gemsdk_main per mode
+  root_path: dataset/GEMS-GER_data
+  data_path: dynamic
+  target: GWL
+  date_col: date
+  features: MS
+  freq: W
+  diff: false
+
+  # gems-ger is already weekly-on-Mondays; resample: W is a no-op but keeps the
+  # real-forecast variant happy (it requires a Monday anchor).
+  resample: W
+
+  # THE KNOB. Drops evaporation_pred / precipitation_pred entirely: no
+  # synthetic shift-mode forecast, no real ECMWF ensemble, nothing about
+  # the future beyond the calendar. This is the only line that differs
+  # from gemsdk_tft_ger_transfer.yaml.
+  use_forecasts: false
+
+  # Inert while use_forecasts is false (dataset.py gates the split-out on
+  # forecast_in_mark AND use_forecasts). Kept at R1's value so a diff
+  # against that config shows exactly one changed setting.
+  forecast_in_mark: true
+  ext_forecast_length: 30    # unused under forecast_in_mark, kept for parity
+  forecast_dir: dataset/denmark_data/ecmwf_forecast  # ECMWF grid (sampled per well lon/lat)
+
+  # How the TFT embeds x_mark = [2 time cols (freq W)] + [evap_pred, precip_pred].
+  # NOT pinned here -- SWEPT per arm, see `arms:` below.
+  #
+  # The library's known-input handling changed (TFTKnownEmbedding), so this is
+  # now a real ablation rather than a formality:
+  #   per_var  each forecast column gets its own DataEmbedding and its own slot
+  #            in the variable selection network, and the extras are embedded
+  #            WITHOUT the datetime mark (DataEmbedding(x, None)) -- the time
+  #            signal reaches the model only via the dedicated time variables.
+  #            known_len = time_len + 2. Per-variable importance stays readable.
+  #   fused    the WHOLE mark collapses into ONE known variable through a single
+  #            DataEmbedding that DOES see the time mark. known_len = 1. Compact,
+  #            but variable importance for the forecast columns is gone.
+  # Same data, different inductive bias. Runs trained before this change are not
+  # comparable to these -- that is why poster/results and logs/poster were cleared.
+  #
+  # NOTE: known_len_extra is NOT set here on purpose - dataset.py derives it
+  # from forecast_in_mark (=2) and overwrites any yaml value. 'fused' requires
+  # known_len_extra > 0, i.e. forecast_in_mark: true.
+
+  # GER dynamic feature set, canonical (post-rename) names. Listed explicitly
+  # to EXCLUDE GWL_flag (a quality flag, not a covariate); without this the
+  # dataset would keep every CSV column and feed the flag to the model.
+  dynamic_cols_ger:
+    - GWL
+    - pr
+    - tas
+    - tasmax
+    - tasmin
+    - hurs
+    - evap_pot
+    - evap_act
+    - soil_moist
+    - soil_temp
+    - sro
+    - ssro
+    - sdwe
+    - sm
+    - sf
+
+  # Floor on per-well length in WEEKS (~2 yr); the seq+pred window filter drops
+  # the rest. Keeps well-observed wells for stable per-well scalers.
+  min_length: 100
+
+  # Held-out "new" wells, sampled from the GER static file (gemsdk_main picks
+  # the source from dataset_mode). Same fraction+seed as the DK run.
+  holdout_fraction: 0.1
+  holdout_seed: 42
+  # Honest new-well simulation in WEEKS (~31 wk = first ~7 months). Leave
+  # commented for the optimistic full-history variant; enable for the honest one.
+  #holdout_history_days: 31
+
+  train_ratio: 0.7
+  val_ratio: 0.2
+
+  decomp_type: series_decomp
+  checkpoints: ./checkpoints/
+
+  des: Exp
+  task_name: long_term_forecast
+
+  # Model hyperparams identical to the DK transfer config so the only thing
+  # that differs between the two experiments is the data (and weekly vs daily).
+  expand: 2
+  d_conv: 4
+  top_k: 5
+  num_kernels: 6
+  d_model: 64
+  n_heads: 8
+  e_layers: 2
+  d_layers: 1
+  d_ff: 256
+  moving_avg: 13        # ~quarter-year at weekly resolution
+  factor: 3
+  distil: true
+  dropout: 0.1
+  embed: timeF
+  activation: gelu
+  channel_independence: 1
+  decomp_method: moving_avg
+  use_norm: 1
+  down_sampling_layers: 0
+  down_sampling_window: 1
+  down_sampling_method: avg
+  seg_len: 16
+  p_hidden_dims:
+    - 128
+    - 128
+  p_hidden_layers: 2
+  augmentation_ratio: 0
+
+# Encoder-length sweep (weeks). dataset_mode=ger trains shift-mode (hindcast
+# with perfect-foresight weather); the callback additionally evaluates the
+# real-ECMWF-forecast counterpart (ger_forecast) and logs realfc_test_* metrics.
+combinations:
+  - seq_len:
+      #- 4
+      #- 8
+      - 13
+      - 31
+    pred_len:
+      - 30
+    dataset_mode:
+      - ger
+
+    # Arms: loss only. known_embed cannot be swept here -- with
+    # use_forecasts: false there are no extra known variables
+    # (known_len_extra == 0), so 'fused' raises "needs known_len_extra > 0"
+    # and per_var degenerates to the plain time embedding. That is the correct
+    # behaviour, not a limitation: there is no forecast variable to embed.
+    #
+    # Compare this run against R1's per_var arms; the fused arm is a question
+    # about how forecast columns enter, which is moot when there are none.
+    arms:
+      - loss: MSE
+        known_embed: per_var
+        log_dir: logs/poster/ger_noforecast/mse
+      - loss: pinball
+        quantiles: [0.1, 0.5, 0.9]
+        known_embed: per_var
+        log_dir: logs/poster/ger_noforecast/pinball

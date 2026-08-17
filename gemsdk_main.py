@@ -32,6 +32,12 @@ def parse_args():
         "--skip", type=int, default=0,
         help="Skip the first n iterations, useful if training crashed",
     )
+    parser.add_argument(
+        "--gpu", type=int, default=PREFERED_GPU,
+        help=f"CUDA device index to train on (default: {PREFERED_GPU}). Pin "
+             "different indices to run several configs concurrently. Ignored "
+             "when CUDA is unavailable.",
+    )
     return parser.parse_args()
 
 
@@ -42,7 +48,10 @@ def main():
         full_config = yaml.safe_load(f)
 
     org_config = full_config.get("defaults")
-    setup_gpu_args(org_config, prefered_gpu=PREFERED_GPU)
+    # --gpu pins this whole invocation to one device, so several configs can
+    # be launched concurrently on different cards. setup_gpu_args writes
+    # devices/accelerator/device into the config; the yaml never carries them.
+    setup_gpu_args(org_config, prefered_gpu=parsed_args.gpu)
 
     combinations = parse_yaml_combinations(parsed_args.yaml)
 
