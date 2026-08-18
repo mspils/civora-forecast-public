@@ -9,19 +9,23 @@ for each (data_path, model) combination.
 """
 import argparse
 from pathlib import Path
-import yaml
+
 import optuna
-from optuna.integration import PyTorchLightningPruningCallback
 import torch
-from lightning.pytorch.callbacks import TQDMProgressBar, EarlyStopping, ModelCheckpoint
-from lightning.pytorch.loggers import TensorBoardLogger
-from lightning.pytorch import Trainer, seed_everything
-
-from forecastlib.utils.tools import ConfigTracker, setup_gpu_args, parse_yaml_combinations
+import yaml
 from forecastlib.data_provider.data_module import CustomDataModule
+from forecastlib.utils.tools import (
+    ConfigTracker,
+    parse_yaml_combinations,
+    setup_gpu_args,
+)
+from lightning.pytorch import Trainer
+from lightning.pytorch.callbacks import EarlyStopping, ModelCheckpoint, TQDMProgressBar
+from lightning.pytorch.loggers import TensorBoardLogger
+from optuna.integration import PyTorchLightningPruningCallback
 
-from dataset import DATASET_MODES, make_real_forecast_factory, sample_holdout
 from callbacks import GemsGerCallback
+from dataset import DATASET_MODES, make_real_forecast_factory, sample_holdout
 from lightning_module import LightningModule_GEMS
 
 MONITOR = "val_loss"

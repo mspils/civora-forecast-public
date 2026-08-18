@@ -19,10 +19,9 @@ Typical workflow::
 
 from __future__ import annotations
 
-import matplotlib.cm as cm
 import matplotlib.pyplot as plt
 import pandas as pd
-
+from matplotlib import cm
 
 # ---------------------------------------------------------------------------
 # Internal helpers

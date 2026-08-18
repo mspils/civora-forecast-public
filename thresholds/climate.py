@@ -120,4 +120,4 @@ class ClimateIndex:
         sd = ref.std(ddof=1)
         z = (value - ref.mean()) / sd if sd > 0 else 0.0
         pct = 100.0 * (ref < value).mean()
-        return float(z), float(value), int(len(ref)), float(pct)
+        return float(z), float(value), len(ref), float(pct)

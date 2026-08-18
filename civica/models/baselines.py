@@ -48,7 +48,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from civica import dist, scoring
+from civica import dist
 from civica.models.base import Batch, Model
 
 #: The knot grid the pooled shapes are stored on. Fine enough that

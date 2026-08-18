@@ -9,14 +9,11 @@ forecastlib stays an unmodified dependency.
 
 from pathlib import Path
 
+import forecastlib.utils.metrics as mt
 import lightning.pytorch as pl
 import numpy as np
 import pandas as pd
 import torch
-from lightning.pytorch.callbacks import Callback, TQDMProgressBar
-from torch.utils.data import DataLoader
-
-import forecastlib.utils.metrics as mt
 from forecastlib.models.LightningWrapper import CustomLightningModule
 from forecastlib.utils.quantile import (
     coverage_series,
@@ -24,6 +21,8 @@ from forecastlib.utils.quantile import (
     pinball_series,
     quantile_crossing_series,
 )
+from lightning.pytorch.callbacks import Callback, TQDMProgressBar
+from torch.utils.data import DataLoader
 
 
 class GemsGerCallback(Callback):

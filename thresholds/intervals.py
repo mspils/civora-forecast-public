@@ -84,7 +84,7 @@ def interval_for(pred_value, errs, levels=DEFAULT_LEVELS, n_bins=4, min_per_bin=
         los.append(lo); his.append(hi)
     # The prediction is too high by `err`, so subtracting it recovers truth.
     return (float(pred_value - np.mean(his)), float(pred_value - np.mean(los)),
-            int(len(uniq)), mode)
+            len(uniq), mode)
 
 
 def main(argv=None):

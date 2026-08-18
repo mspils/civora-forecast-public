@@ -30,7 +30,7 @@ import pandas as pd
 import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "preprocessing_scripts"))
-from station_filter import allowed_ts_ids  # noqa: E402
+from station_filter import allowed_ts_ids
 
 
 def load_config(path):
@@ -59,7 +59,7 @@ def gap_stats(idx, structural_gap_days):
     runs = step[step > 1] - 1  # lengths of missing-day runs
     structural = runs[runs > structural_gap_days]
     return dict(
-        n_gaps=int(len(runs)),
+        n_gaps=len(runs),
         max_gap_days=int(runs.max()) if len(runs) else 0,
         missing_frac=float(runs.sum()) / span_days,
         frac_missing_structural=float(structural.sum()) / span_days,

@@ -13,8 +13,8 @@ checkpointing and early stopping watch.
 
 from __future__ import annotations
 
-import numpy as np
 import lightning as L
+import numpy as np
 import torch
 
 from civica import scoring

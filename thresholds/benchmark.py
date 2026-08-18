@@ -37,7 +37,6 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-import yaml
 
 from thresholds.inventory import load_config, load_series
 
@@ -660,6 +659,7 @@ def run(cfg, mode, estimator_names, context="dk", pool_path=None):
     f_i_pred = {}
     if {"regional_variance_static", "regional_static_climate"} & set(estimator_names):
         from sklearn.linear_model import RidgeCV
+
         from thresholds.statics import build_features
         fr = per_well_variance_fractions(series_by_ts, list(series_by_ts))
         X, used = build_features(donors.loc[fr.index], cfg["pool"]["static_csv"],

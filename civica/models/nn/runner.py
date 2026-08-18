@@ -15,8 +15,8 @@ from __future__ import annotations
 import logging
 import warnings
 
-import numpy as np
 import lightning as L
+import numpy as np
 import torch
 from lightning.pytorch.callbacks import EarlyStopping, ModelCheckpoint
 from lightning.pytorch.loggers import CSVLogger

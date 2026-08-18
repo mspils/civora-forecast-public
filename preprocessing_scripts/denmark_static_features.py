@@ -25,18 +25,16 @@ To reload without recomputing:
 
 import os
 import subprocess
+from pathlib import Path
+
+import geopandas as gpd
 import numpy as np
 import pandas as pd
-import geopandas as gpd
-import requests
 import rasterio
-from pathlib import Path
+import requests
 from pyproj import Transformer
 from rasterio.windows import Window
-from shapely.geometry import MultiPoint
-from shapely.ops import unary_union, linemerge
-
-from typing import Dict, List, Optional, Tuple
+from shapely.ops import linemerge, unary_union
 from tqdm import tqdm
 
 try:  # script is run both as a module and directly from the repo root
@@ -74,7 +72,7 @@ SAGA_CI_FILE     = "dk_CI.sdat"
 SAGA_MRN_FILE    = "dk_MRN.sdat"
 
 # Column mapping: (raster filename, target column name)
-DEM_RASTER_COLUMNS: List[Tuple[str, str]] = [
+DEM_RASTER_COLUMNS: list[tuple[str, str]] = [
     (SAGA_SLOPE_FILE,  "DTM20_SL"),
     (SAGA_ASPECT_FILE, "DTM20_AS"),
     (SAGA_C_GENE_FILE, "DTM20_GC"),
@@ -90,7 +88,7 @@ DEM_RASTER_COLUMNS: List[Tuple[str, str]] = [
 # Source: EEA Copernicus Land Monitoring Service
 #   https://land.copernicus.eu/en/products/corine-land-cover/
 # Place each unpacked archive at: <output_root>/corine/<folder>/DATA/<file>
-CORINE_RASTER_COLUMNS: List[Tuple[str, str, str]] = [
+CORINE_RASTER_COLUMNS: list[tuple[str, str, str]] = [
     ("u2000_clc1990_v2020_20u1_raster100m", "U2000_CLC1990_V2020_20u1.tif", "CLC_90"),
     ("u2006_clc2000_v2020_20u1_raster100m", "U2006_CLC2000_V2020_20u1.tif", "CLC_00"),
     ("u2012_clc2006_v2020_20u1_raster100m", "U2012_CLC2006_V2020_20u1.tif", "CLC_06"),
@@ -146,8 +144,8 @@ class WatsonCAPI:
 
     def __init__(
         self,
-        username: Optional[str] = None,
-        password: Optional[str] = None,
+        username: str | None = None,
+        password: str | None = None,
     ):
         self.session = requests.Session()
         username = username or os.getenv("watson_user", "")
@@ -366,7 +364,7 @@ def load_static(output_root: Path, filename: str = STATIC_CACHE_FILENAME) -> pd.
 # ---------------------------------------------------------------------------
 
 def download_copdem(
-    bbox: Dict[str, float],
+    bbox: dict[str, float],
     output_path: Path,
     api_key: str = "",
 ) -> Path:
@@ -402,8 +400,7 @@ def download_copdem(
     )
     r.raise_for_status()
     with open(output_path, "wb") as f:
-        for chunk in r.iter_content(chunk_size=8192):
-            f.write(chunk)
+        f.writelines(r.iter_content(chunk_size=8192))
     print(f"Saved {output_path} ({output_path.stat().st_size / 1e6:.1f} MB)")
     return output_path
 
@@ -550,7 +547,7 @@ def add_dem_features(
     df: pd.DataFrame,
     output_root: Path,
     dem_dir: str = "dem",
-    raster_columns: List[Tuple[str, str]] = DEM_RASTER_COLUMNS,
+    raster_columns: list[tuple[str, str]] = DEM_RASTER_COLUMNS,
 ) -> pd.DataFrame:
     """
     Sample SAGA-derived terrain rasters at each well location.
@@ -584,7 +581,7 @@ def add_dem_features(
 def add_corine_features(
     df: pd.DataFrame,
     output_root: Path,
-    raster_columns: List[Tuple[str, str, str]] = CORINE_RASTER_COLUMNS,
+    raster_columns: list[tuple[str, str, str]] = CORINE_RASTER_COLUMNS,
 ) -> pd.DataFrame:
     """
     Sample Corine Land Cover rasters (EPSG:3035) at each well location.
@@ -801,7 +798,7 @@ def _stream_distances(points, stream_source) -> np.ndarray:
 def add_stream_distances(
     df: pd.DataFrame,
     output_root: Path,
-    strahler_orders: List[int] | None = None,
+    strahler_orders: list[int] | None = None,
     river_net_path:    str = EU_MOHP_RIVER_NET,
     inland_water_path: str = EU_MOHP_INLAND_WATER,
     study_area_path:   str = EU_MOHP_STUDY_AREA,

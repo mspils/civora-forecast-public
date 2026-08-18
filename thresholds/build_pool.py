@@ -26,7 +26,7 @@ import glob
 import json
 import os
 import sys
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pandas as pd
@@ -34,7 +34,7 @@ import pandas as pd
 from thresholds.inventory import load_config, read_gwl
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "preprocessing_scripts"))
-from station_filter import allowed_ts_ids  # noqa: E402
+from station_filter import allowed_ts_ids
 
 DEFAULT_OUT = Path("dataset/denmark_data/civica/gwl_observed.parquet")
 
@@ -116,12 +116,12 @@ def build(cfg, out_path=DEFAULT_OUT, sources=("dk",), resample=None):
     df.to_parquet(out_path, index=False)
 
     prov = {
-        "built_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "built_utc": datetime.now(UTC).isoformat(timespec="seconds"),
         "sources": list(sources),
         "resample": resample or "none (native cadence)",
         "locations_csv": pool["locations_csv"],
         "n_wells": len(set(kept)),
-        "n_rows": int(len(df)),
+        "n_rows": len(df),
         "date_min": str(df.date.min().date()),
         "date_max": str(df.date.max().date()),
         "interpolation": "none",

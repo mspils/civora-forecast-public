@@ -35,13 +35,13 @@ exists to avoid.
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import numpy as np
 import pandas as pd
 
-from civica import batching, cases as cases_mod, paths, pool, scoring, spatial, statics
-from civica import features, wells
+from civica import batching, features, paths, pool, scoring, statics, wells
+from civica import cases as cases_mod
 from civica.config import Config
 
 #: The five 2025 installations plus the nearby 2019-2021 well.
@@ -145,8 +145,8 @@ def _manifest(cfg: Config, case_tag: str, model_name: str, cases, exclude_odense
         "case_fingerprint": registry.case_fingerprint(cases),
         "exclude_odense": bool(exclude_odense),
         "holdout_radius_km": cfg.splits.holdout_radius_km if exclude_odense else None,
-        "n_cases": int(len(cases)), "n_wells": int(cases["well"].nunique()),
-        "saved_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "n_cases": len(cases), "n_wells": int(cases["well"].nunique()),
+        "saved_utc": datetime.now(UTC).isoformat(timespec="seconds"),
     }
 
 

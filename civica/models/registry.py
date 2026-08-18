@@ -321,7 +321,6 @@ def inventory() -> pd.DataFrame:
     fingerprint it was computed against, and whether a persisted production
     model exists. The notebook entry point for "what do I have?".
     """
-    import json
 
     rows = []
     for path in sorted(paths.LOGS.glob("predictions_*.parquet")):
@@ -334,7 +333,7 @@ def inventory() -> pd.DataFrame:
             val = g[g["split"] == "val"]
             rows.append({
                 "case_tag": tag, "model": model,
-                "n_cases": int(len(val)), "n_wells": int(val["well"].nunique()),
+                "n_cases": len(val), "n_wells": int(val["well"].nunique()),
                 "sources": "+".join(sorted(val["source"].unique())),
                 "folds": int(val["fold"].nunique()) if "fold" in val else 0,
                 "splits": "+".join(splits),

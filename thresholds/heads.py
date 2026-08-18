@@ -32,13 +32,14 @@ Adding a head is one registry entry and changes nothing else.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Callable
 
 import numpy as np
 from scipy import optimize, stats
 
-from thresholds.fit_distributions import FAMILIES as SCIPY_FAMILIES, l_moments
+from thresholds.fit_distributions import FAMILIES as SCIPY_FAMILIES
+from thresholds.fit_distributions import l_moments
 
 # Standardised GWL lives within a few sd of zero. Beyond this a predicted
 # parameter vector has left the region where its family is well behaved and the

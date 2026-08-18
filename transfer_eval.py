@@ -45,22 +45,22 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
+import forecastlib.utils.metrics as mt
 import numpy as np
 import pandas as pd
-
-import forecastlib.utils.metrics as mt
 from forecastlib.data_provider.data_module import CustomDataModule
 from forecastlib.utils.tools import load_model_settings
+
 from dataset import (
+    _GER_KW,
+    _HUS_KW,
     HUS_DYNAMIC_CANONICAL,
+    Dataset_GEMS,
     _Dataset_GEMS_DK_Forecast,
     _Dataset_GEMS_DK_GER_Forecast,
     _Dataset_GEMS_DK_GER_HUS_Forecast,
     _Dataset_GEMS_GER_Forecast,
     _Dataset_GEMS_GER_HUS_Forecast,
-    _GER_KW,
-    _HUS_KW,
-    Dataset_GEMS,
     random_holdout_wells,
 )
 from lightning_module import LightningModule_GEMS, predict_per_member
@@ -381,7 +381,7 @@ def per_well_aggregate_metrics(series_df: pd.DataFrame, metric_names=DEFAULT_MET
         row = {name: float(np.asarray(fn(true, pred)).reshape(-1)[0]) for name, fn in metric_fns.items()}
         # Share of this well's forecasts inside the ensemble min/max envelope.
         row["in_envelope"] = float(np.nanmean(env))
-        row["n"] = int(len(true))
+        row["n"] = len(true)
         rows[ts_id] = row
     return pd.DataFrame.from_dict(rows, orient="index").sort_index()
 
@@ -549,10 +549,10 @@ def main():
         print(curve.loc[reps].round(4))
     print("(one row per lead step; full per-step x per-well detail via --out)")
 
-    print(f"\n=== Aggregated per-well skill (all issuances x lead steps pooled) ===")
+    print("\n=== Aggregated per-well skill (all issuances x lead steps pooled) ===")
     print("Mean over wells:")
     print(agg_metrics.drop(columns=["n"]).mean().round(4).to_string())
-    print(f"(defined even for single-issuance wells; per-well detail via --agg-out)")
+    print("(defined even for single-issuance wells; per-well detail via --agg-out)")
 
     if args.out:
         step_metrics.to_csv(args.out)

@@ -78,13 +78,13 @@ from pyproj import Transformer
 # Repo root on sys.path so the STATIC_COLS definition is shared with
 # dataset.py instead of drifting in a copy here (imports torch, ~20 s).
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from dataset import COLS_REAL, COLS_CAT, INCORRECT_COLS  # noqa: E402
-
-from denmark_static_features import (  # noqa: E402
+from denmark_static_features import (
     add_corine_features,
     add_hysog_feature,
 )
-from extract_era5_to_stations import load_era5, sample_at_point, _rh  # noqa: E402
+from extract_era5_to_stations import _rh, load_era5, sample_at_point
+
+from dataset import COLS_CAT, COLS_REAL, INCORRECT_COLS
 
 # ---------------------------------------------------------------------------
 # Paths

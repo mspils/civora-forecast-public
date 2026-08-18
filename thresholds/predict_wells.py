@@ -90,6 +90,7 @@ def fit_climate_coef(donor_series, donors, climate, start, end, cycle, min_cases
 def build_context(cfg, donors, donor_series, targets, inv):
     """Regional context plus the M1 static model, fitted on all donors."""
     from sklearn.linear_model import RidgeCV
+
     from thresholds.statics import build_features
 
     ctx = {
@@ -160,7 +161,7 @@ def main(argv=None):
 
         ctx_by_target[ts] = ctx
         print(f"DK_{ts}  {r.loc_name}")
-        print(f"   record {str(r.start.date())} -> {str(r.end.date())} "
+        print(f"   record {r.start.date()!s} -> {r.end.date()!s} "
               f"({r.span_years*12:.1f} months, {int(r.n_obs)} obs)")
         print(f"   climate anomaly z={z:+.2f}; correction fitted on {n_fit} matched "
               f"donor stubs (const {const:+.3f}, slope {slope:+.3f})")

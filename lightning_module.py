@@ -35,11 +35,11 @@ import lightning.pytorch as pl
 import numpy as np
 import pandas as pd
 import torch
+from forecastlib.models.LightningWrapper import CustomLightningModule
 from lightning.pytorch.callbacks import EarlyStopping, ModelCheckpoint
 from torch.utils.data import DataLoader, Subset
-
-from forecastlib.models.LightningWrapper import CustomLightningModule
 from tqdm import tqdm
+
 
 class LightningModule_GEMS(CustomLightningModule):
     """CustomLightningModule variant that doesn't pretend to inverse-

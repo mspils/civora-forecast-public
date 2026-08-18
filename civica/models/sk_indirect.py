@@ -34,7 +34,7 @@ cross-validated penalty is the honest starting point.
 from __future__ import annotations
 
 import numpy as np
-from sklearn.ensemble import (HistGradientBoostingRegressor, RandomForestRegressor)
+from sklearn.ensemble import HistGradientBoostingRegressor, RandomForestRegressor
 from sklearn.linear_model import RidgeCV
 
 from civica import dist

@@ -39,6 +39,7 @@ from scipy import stats
 
 from thresholds.inventory import load_config, load_series
 
+
 # ---------------------------------------------------------------------------
 # Segments: which slice of a well's record a distribution is fitted to.
 #
@@ -228,7 +229,7 @@ def main(argv=None):
             for fam in families:
                 if (well, seg, fam) in done:
                     continue
-                fit_rows.append({**base, **{"ts_id": ts}, **fit_one(z, fam, quantiles)})
+                fit_rows.append({**base, "ts_id": ts, **fit_one(z, fam, quantiles)})
 
     ft = pd.concat([old_fits, pd.DataFrame(fit_rows)], ignore_index=True) \
         if old_fits is not None and fit_rows else (pd.DataFrame(fit_rows) if old_fits is None else old_fits)

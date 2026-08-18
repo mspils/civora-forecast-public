@@ -38,8 +38,6 @@ from __future__ import annotations
 import numpy as np
 import torch
 
-from civica import dist
-
 
 def q_grid(k: int = 199, *, torch_out: bool = False, device=None, dtype=None):
     """Midpoint quantile levels ``(k - 0.5)/k``.

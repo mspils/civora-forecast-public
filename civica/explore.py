@@ -29,7 +29,8 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
-from civica import batching, cases as cases_mod, config, paths, pool
+from civica import batching, config, paths, pool
+from civica import cases as cases_mod
 
 #: Documented categorical order, matching civica.plots so a model keeps its
 #: colour between the static figures and these.

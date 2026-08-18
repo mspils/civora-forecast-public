@@ -115,7 +115,6 @@ def _print_board(board) -> None:
 
 
 def cmd_report(args) -> None:
-    import pandas as pd
 
     from civica import evaluate, plots, predict
 

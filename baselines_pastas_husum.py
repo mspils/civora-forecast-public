@@ -24,15 +24,11 @@ can be reloaded via ``PastasWrapper.from_disk``; fit statistics are written to
 from __future__ import annotations
 
 import argparse
-from pathlib import Path
-
 import re
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
-import yaml
-
-from forecastlib import PastasWrapper
 
 # ---------------------------------------------------------------------------
 # pastas 1.11 x pandas 3.0 shim: pandas 3 made "D" a calendar offset, so
@@ -42,9 +38,11 @@ from forecastlib import PastasWrapper
 # them through offset.n - and rebind the names in every pastas module that
 # imported them at module level. Remove once pastas ships pandas-3 support.
 # ---------------------------------------------------------------------------
-import pastas.model as _ps_model  # noqa: E402
-import pastas.timeseries as _ps_timeseries  # noqa: E402
-from pastas import timeseries_utils as _ps_tsu  # noqa: E402
+import pastas.model as _ps_model
+import pastas.timeseries as _ps_timeseries
+import yaml
+from forecastlib import PastasWrapper
+from pastas import timeseries_utils as _ps_tsu
 
 
 def _day_freq_shim(orig):
@@ -63,7 +61,7 @@ for _mod in (_ps_tsu, _ps_model, _ps_timeseries):
     if hasattr(_mod, "_get_dt"):
         _mod._get_dt = _get_dt_shim
 
-import pastas as ps  # noqa: E402  (after the shim so freq handling is fixed)
+import pastas as ps
 
 DEFAULT_CONFIG = Path("configs/pastas_husum.yaml")
 
@@ -167,7 +165,7 @@ def apply_bounds(wrapper: PastasWrapper, bounds_cfg: list[dict]) -> None:
 def fit_well(ts_id: str, obs: pd.Series, prec: pd.Series, evap: pd.Series,
              model_cfg: dict, test_start: pd.Timestamp, log_dir: Path,
              bounds_cfg: list[dict] | None = None, save: bool = True,
-             well_stress: tuple[pd.DataFrame, "np.ndarray"] | None = None) -> PastasWrapper:
+             well_stress: tuple[pd.DataFrame, np.ndarray] | None = None) -> PastasWrapper:
     """Fit one PastasWrapper on data strictly before ``test_start``.
 
     The full-length stresses are attached at construction, so later
@@ -222,7 +220,7 @@ def _scores(obs: pd.Series, sim: pd.Series) -> dict[str, float]:
         "mae": float(np.abs(err).mean()),
         "rmse": float(np.sqrt((err ** 2).mean())),
         "nse": float(1.0 - np.sum(err ** 2) / denom) if denom > 0 else float("nan"),
-        "n": int(len(o)),
+        "n": len(o),
     }
 
 

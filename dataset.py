@@ -1,21 +1,18 @@
 import glob
-from logging import warn
 import os
-import re
 import warnings
 from pathlib import Path
-from typing import Any
-from tqdm import tqdm
 
 import numpy as np
 import pandas as pd
 import torch
 import xarray as xr
+from forecastlib.utils.timefeatures import (
+    get_data_stamp,
+)
 from sklearn.preprocessing import LabelEncoder, StandardScaler
 from torch.utils.data import Dataset
-
-
-from forecastlib.utils.timefeatures import get_data_stamp, time_features, time_features_from_frequency_str
+from tqdm import tqdm
 
 #in both sets, and look reasonable
 COLS_REAL = ["DTM20_SL", "DTM20_AS", "DTM20_TRI","DTM20_CI",
@@ -304,7 +301,7 @@ class Dataset_GEMS(Dataset):
         # full horizon.
         if (self.use_forecasts and not self.forecast_in_mark
                 and self.seq_len < self.pred_len):
-            warn(
+            warning(
                 "seq_len < pred_len with shift-mode forecasts in seq_x: the "
                 "encoder window cannot contain measured future weather for the "
                 "whole horizon, and real-forecast ensembles collapse to zero "

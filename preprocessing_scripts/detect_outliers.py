@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """
 Created on Tue May 27 15:20:20 2025
 @author: Marc (adapted for the per-well gems-dk format)

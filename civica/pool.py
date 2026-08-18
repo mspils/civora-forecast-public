@@ -33,7 +33,7 @@ from __future__ import annotations
 
 import json
 import sys
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 import numpy as np
@@ -43,7 +43,7 @@ from tqdm import tqdm
 from civica import paths
 
 sys.path.insert(0, str(paths.STATION_FILTER_DIR))
-from station_filter import allowed_ts_ids  # noqa: E402
+from station_filter import allowed_ts_ids
 
 #: ``name -> (directory, filename prefix, source, cadence)``.
 POOLS = {
@@ -152,7 +152,7 @@ def build(name: str, *, progress: bool = True) -> tuple[pd.DataFrame, dict]:
           .reset_index(drop=True))
 
     prov = {
-        "built_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "built_utc": datetime.now(UTC).isoformat(timespec="seconds"),
         "pool": name,
         "source": source,
         "cadence": cadence,
@@ -160,7 +160,7 @@ def build(name: str, *, progress: bool = True) -> tuple[pd.DataFrame, dict]:
         "files_found": n_total,
         "station_filter_kept": None if ids is None else len(ids),
         "n_wells": int(df["well"].nunique()),
-        "n_rows": int(len(df)),
+        "n_rows": len(df),
         "date_min": str(df["date"].min().date()),
         "date_max": str(df["date"].max().date()),
         "interpolation": "none",
