@@ -1,0 +1,56 @@
+# Pastas baselines for the harmonized Husum wells (poster/PLAN.md Phase 1).
+#
+#   python baselines_pastas_husum.py [configs/pastas_husum.yaml]
+#
+# Model defaults mirror idaflex-forecast/configs/fit_config_example.yaml
+# (linear recharge, exponential response, AR noise model), but the data come
+# from the harmonized GEMS layout (daily GWL + ERA5 weather per well) so the
+# protocol matches the TFT experiments: train strictly before test_start,
+# weekly W-MON scoring.
+data:
+  dynamic_dir: dataset/groundwater/husum/dynamic
+  test_start: "2022-01-01"
+  # ERA5 evaporation column used as the (sign-flipped) evap stress:
+  #   evaporation_sum            actual evaporation
+  #   potential_evaporation_sum  potential evaporation
+  # Potential wins on the Husum wells (better train AND holdout NSE on 8-10
+  # of 10 wells) and matches the pastas convention - recharge models expect
+  # potential ET and estimate actual ET internally.
+  evap_source: potential_evaporation_sum
+
+model:
+  model_id: pastas_spline
+  stress_model: recharge     # recharge | tarso | stress
+  recharge_class: linear     # linear | flex | berendrecht | peterson
+  # Spline (as in the old idaflex Husum models, e.g. CG_Christiansen_spline_v1)
+  # beats exponential decisively here: with exponential, 9/10 wells pin the
+  # evap factor at its -2 bound and holdout NSE goes negative on 3 wells;
+  # with spline f sits at -0.6..-1.2 and holdout NSE is 0.38-0.83 on all 10.
+  rfunc_class: spline        # exponential | gamma | spline | doubleexponential
+  noise_model: true
+  warmup: 365
+  report: false
+
+log_base: logs/pastas_husum
+
+# Optional widened bounds, as in idaflex-forecast/configs/fit_config_example.yaml.
+# Tested on the current 2017-2022 record: NO improvement (identical NSE within
+# optimizer noise; with the spline rfunc nothing touches the pastas default
+# bounds). Left here commented out in case longer records need it - the old
+# CG_Christiansen_spline_v1 fit did use slightly negative spline nodes.
+#parameter_bounds:
+#  - params:
+#      - recharge_f
+#      - recharge_1
+#      - recharge_2
+#      - recharge_4
+#      - recharge_8
+#      - recharge_16
+#      - recharge_32
+#      - recharge_64
+#      - recharge_128
+#      - recharge_256
+#      - recharge_512
+#      - recharge_1024
+#    pmin: -20
+#    pmax: 10

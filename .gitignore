@@ -9,3 +9,4 @@ __pycache__/
 uv.lock
 screenlog.0
 .venv/
+results/

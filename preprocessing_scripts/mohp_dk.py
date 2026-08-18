@@ -11,9 +11,8 @@ Output columns added per Strahler order N:
     lateral_position_N        stream_distance / divide_stream_distance  (0=stream, 1=divide)
 """
 
-import numpy as np
-import pandas as pd
 import geopandas as gpd
+import numpy as np
 from shapely.geometry import MultiPoint
 from shapely.ops import unary_union, voronoi_diagram
 

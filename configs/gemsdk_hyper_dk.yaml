@@ -1,0 +1,152 @@
+# Optuna HPO over a single gems source (DK daily OR GER weekly).
+#
+#   python main_hyper.py --yaml configs/gemsdk_hyper.yaml --trials 60
+#
+# Switching source: toggle the SOURCE SELECT block below - comment the active
+# source, uncomment the other. GER is sampled weekly and DK daily, so the
+# window lengths (seq/label/pred) and the moving-average / seg_len knobs differ;
+# weekly horizons are chosen to match the daily ones (~7 months):
+#   seq_len 31 wk ~= 90 d ... 215 d;  pred_len 30 wk ~= 215 d.
+#
+# How this differs from a gemsdk_main.py config:
+#   * `models:` is the candidate list TPE samples from (one architecture per
+#     trial); each model's architecture hyperparameters are sampled in its own
+#     namespace, and the study-wide MedianPruner prunes weak trials of any model
+#     early by comparing val_loss across the whole study.
+#   * The values tuned by main_hyper's search space (learning_rate, dropout,
+#     d_model, n_heads, e_layers, d_layers, d_ff, plus per-model extras) are
+#     OVERRIDDEN per trial - the entries below are only fallbacks.
+#   * HPO trials run lean by default (val-only, no per-well test / real-forecast
+#     pass); flip `hpo_full_eval` / `eval_real_forecast` to re-enable per trial.
+defaults:
+  # ===================== SOURCE SELECT =======================
+  # Exactly one of the two blocks must be active. log_dir / study_name are
+  # source-specific so DK and GER don't share an Optuna study or log dir
+  # (data_path is "dynamic" for both, so the auto tag alone wouldn't separate).
+  #
+  # --- DK (daily) --------------------------------------------
+  dataset_mode: dk
+  root_path: dataset/denmark_data
+  study_name: hyper_dk2
+  log_dir: logs/hyper/gemsdk_dk2
+  freq: D
+  seq_len: 215
+  label_len: 60            # <= seq_len
+  pred_len: 215            # matched to the ECMWF horizon (days), should be >= seq_len to work with itransformer
+  ext_forecast_length: 215
+  moving_avg: 25           # ~quarter-year at daily resolution
+  seg_len: 96
+  min_length: 500          # per-well floor in DAYS
+  # #holdout_history_days: 215   # honest new-well sim (first ~7 months)
+  #
+  # --- GER (weekly) ------------------------------------------
+  # dataset_mode: ger
+  # root_path: dataset/GEMS-GER_data
+  # study_name: hyper_ger
+  # log_dir: logs/hyper/gemsdk_ger
+  # freq: W
+  # resample: W                # GER needs a Monday anchor; DK omits this line
+  # seq_len: 31
+  # label_len: 8               # <= seq_len
+  # pred_len: 30               # matched to the ECMWF horizon (weeks)
+  # ext_forecast_length: 30
+  # moving_avg: 13             # ~quarter-year at weekly resolution
+  # seg_len: 16
+  # min_length: 100            # per-well floor in WEEKS (~2 yr)
+  # #holdout_history_days: 31     # honest new-well sim (first ~7 months)
+  # # GER-only: list canonical dynamic cols explicitly to EXCLUDE GWL_flag (a
+  # # quality flag, not a covariate). DK keeps all columns (no equivalent line).
+  # dynamic_cols_ger:
+  #   - GWL
+  #   - pr
+  #   - tas
+  #   - tasmax
+  #   - tasmin
+  #   - hurs
+  #   - evap_pot
+  #   - evap_act
+  #   - evap_ref
+  #   - soil_moist
+  #   - soil_temp
+  #   - sro
+  #   - ssro
+  #   - sdwe
+  #   - sm
+  #   - sf
+  # =================== END SOURCE SELECT =====================
+
+  # ----------------------- shared ----------------------------
+  model_id: gemsdk_hyper
+
+  # Candidate architectures for TPE to choose among. Edit freely; every name
+  # must be buildable by the model pipeline and handled by
+  # get_model_specific_search_space (else it lands in the generic fallback).
+  models:
+    - TemporalFusionTransformer
+    - iTransformer
+    - DLinear
+  # `model` is the fallback when `models` is empty; keep it inside the list.
+  model: TemporalFusionTransformer
+
+  itr: 1                  # unused by main_hyper (trials replace itr)
+  num_workers: 10
+  train_epochs: 30        # per-trial budget; pruning cuts the weak ones short
+  batch_size: 512
+  patience: 3             # EarlyStopping on val_loss
+  learning_rate: 0.0001   # tuned per trial
+  loss: MSE               # -> val_loss is MSE, which the pruner monitors
+  lradj: ''
+
+  # HPO eval cost controls (see GemsGerCallback). Lean by default.
+  hpo_full_eval: false
+  eval_real_forecast: false
+
+  data: GEMSDK            # placeholder; overwritten by main_hyper per mode
+  data_path: dynamic
+  target: GWL
+  date_col: date
+  features: MS
+  diff: false
+
+  forecast_in_mark: false
+  forecast_dir: dataset/denmark_data/ecmwf_forecast   # ECMWF grid (per-well lon/lat)
+
+  # Held-out "new" wells - same fraction+seed every run for comparability.
+  holdout_fraction: 0.1
+  holdout_seed: 42
+
+  train_ratio: 0.7
+  val_ratio: 0.2
+
+  decomp_type: series_decomp
+  checkpoints: ./checkpoints/
+  des: Exp
+  task_name: long_term_forecast
+
+  # Fixed architecture defaults. The HPO search space overrides the tuned
+  # subset; the rest are needed so any candidate model can be constructed.
+  expand: 2
+  d_conv: 4
+  top_k: 5
+  num_kernels: 6
+  d_model: 64
+  n_heads: 8
+  e_layers: 2
+  d_layers: 1
+  d_ff: 256
+  factor: 3
+  distil: true
+  dropout: 0.1
+  embed: timeF
+  activation: gelu
+  channel_independence: 1
+  decomp_method: moving_avg
+  use_norm: 1
+  down_sampling_layers: 0
+  down_sampling_window: 1
+  down_sampling_method: avg
+  p_hidden_dims:
+    - 128
+    - 128
+  p_hidden_layers: 2
+  augmentation_ratio: 0

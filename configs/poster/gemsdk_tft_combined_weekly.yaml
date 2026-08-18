@@ -1,0 +1,160 @@
+# DK + GER combined, weekly (Monday-anchored), TemporalFusionTransformer.
+# DK is downsampled to weekly to match GER's native cadence. Sub-source
+# kwargs (file pattern, static schema, evap/precip columns, CRS) come
+# from the bundles in gemsdk_main.py; this config only carries the
+# settings that are uniform across both halves.
+#
+# Dynamic feature widths must match across sources to feed one model:
+# `dynamic_cols_dk` and `dynamic_cols_ger` below give the same 15 canonical
+# columns each; the 2 forecast columns are added on top by the dataset and,
+# under forecast_in_mark, split back out of seq_x onto x_mark.
+#
+#   python gemsdk_main.py --yaml configs/gemsdk_tft_combined_weekly.yaml
+defaults:
+  model_id: gemsdk_tft_combined_weekly
+  model: TemporalFusionTransformer
+
+  seq_len: 31
+  label_len: 8
+  itr: 1
+  log_dir: logs/poster/combined_weekly   # overridden per loss arm below
+
+  num_workers: 10
+  train_epochs: 50
+  batch_size: 512
+  patience: 3
+  learning_rate: 0.0001
+  loss: MSE
+  lradj: cosine
+
+  data: GEMSDK
+  # root_path/data_path are ignored in combined mode; the gems_dk_* and
+  # gems_ger_* keys below take over.
+  root_path: dataset/denmark_data
+  data_path: dynamic
+  gems_dk_root:  dataset/denmark_data
+  gems_dk_data:  dynamic
+  gems_ger_root: dataset/GEMS-GER_data
+  gems_ger_data: dynamic
+
+  target: GWL
+  date_col: date
+  features: MS
+  freq: W
+  diff: false
+
+  resample: W
+
+  # Forecasts as known-future covariates, same as every other poster run.
+  #
+  # This config previously ran in shift mode (no forecast_in_mark) with
+  # seq_len = pred_len = ext_forecast_length = 31, which tiles the horizon
+  # exactly and so never tripped the seq_len < pred_len guard in dataset.py.
+  # It was self-consistent, but wrong for a TFT: in shift mode the weather
+  # forecast enters as an OBSERVED past variable, so the model's known/future
+  # branch carries nothing but the 2 time columns -- future_vsn selects over
+  # time-of-year alone and the decoder never sees predicted weather as a
+  # known input. That is the one thing the TFT architecture exists to do, and
+  # it also made this run structurally incomparable to R1/R3/R6/R7.
+  #
+  # With forecast_in_mark the forecast columns ride on x_mark, which always
+  # spans the full horizon, and known_len_extra becomes 2 -- so this run can
+  # also take the per_var/fused arms below.
+  forecast_in_mark: true
+  ext_forecast_length: 30    # unused under forecast_in_mark, kept for parity
+  forecast_dir: dataset/denmark_data/ecmwf_forecast
+
+  # Both sources are renamed to a canonical vocabulary in
+  # Dataset_GEMS / gemsdk_main, so dynamic_cols is identical across DK
+  # and GER. Full 15-column transferable set (poster runs): every canonical
+  # column both sources supply (evap_ref is dropped at the GER source;
+  # DK-only surface_runoff_sum excluded). Matches gemsdk_tft_ger_transfer
+  # and the Husum source, so this checkpoint is Husum-evaluable.
+  dynamic_cols_dk:  &dyn_cols
+    - GWL
+    - pr
+    - tas
+    - tasmax
+    - tasmin
+    - hurs
+    - evap_pot
+    - evap_act
+    - soil_moist
+    - soil_temp
+    - sro
+    - ssro
+    - sdwe
+    - sm
+    - sf
+  dynamic_cols_ger: *dyn_cols
+
+  train_ratio: 0.7
+  val_ratio: 0.2
+
+  decomp_type: series_decomp
+  checkpoints: ./checkpoints/
+
+  des: Exp
+  task_name: long_term_forecast
+
+  expand: 2
+  d_conv: 4
+  top_k: 5
+  num_kernels: 6
+  d_model: 64
+  n_heads: 8
+  e_layers: 2
+  d_layers: 1
+  d_ff: 256
+  moving_avg: 13
+  factor: 3
+  distil: true
+  dropout: 0.1
+  embed: timeF
+  activation: gelu
+  channel_independence: 1
+  decomp_method: moving_avg
+  use_norm: 1
+  down_sampling_layers: 0
+  down_sampling_window: 1
+  down_sampling_method: avg
+  seg_len: 16
+  p_hidden_dims:
+    - 128
+    - 128
+  p_hidden_layers: 2
+  augmentation_ratio: 0
+
+combinations:
+  # 30, not the old 31: under forecast_in_mark the horizon no longer has to
+  # equal ext_forecast_length, and 30 matches R1/R3/R6/R7 so the per-horizon
+  # skill curves overlay step-for-step.
+  - pred_len:
+      - 30
+    dataset_mode:
+      - combined
+      # combined_forecast trains on the sparse issuance-anchored windows
+      # (see the Dataset_GEMS_Forecast warning); the callback already
+      # evaluates the real-forecast counterpart of the shift-mode run, so
+      # the extra arm is disabled for the poster queue.
+      #- combined_forecast
+
+    # Arms = loss x known_embed, each pinned to its own log_dir so they don't
+    # interleave as version_N inside one directory. Both axes share ONE group
+    # because both set log_dir; as separate groups the later would silently win.
+    # Rationale for each axis: see gemsdk_tft_ger_transfer.yaml.
+    arms:
+      - loss: MSE
+        known_embed: per_var
+        log_dir: logs/poster/combined_weekly/mse_per_var
+      - loss: MSE
+        known_embed: fused
+        log_dir: logs/poster/combined_weekly/mse_fused
+      - loss: pinball
+        quantiles: [0.1, 0.5, 0.9]
+        known_embed: per_var
+        log_dir: logs/poster/combined_weekly/pinball_per_var
+      - loss: pinball
+        quantiles: [0.1, 0.5, 0.9]
+        known_embed: fused
+        log_dir: logs/poster/combined_weekly/pinball_fused

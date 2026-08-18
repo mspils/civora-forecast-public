@@ -1,0 +1,105 @@
+# civica: long-run climatological distribution of groundwater level, from a
+# short record plus site metadata.
+#
+#   python -m civica data
+#   python -m civica cases --variant dkger_weekly
+#   python -m civica fit   --variant dkger_weekly --models baselines
+#   python -m civica report
+#
+# This file carries deviations from the defaults in civica/config.py, which is
+# where every field is documented. Anything absent here uses that default.
+#
+# Not to be confused with configs/civica/thresholds.yaml, which belongs to the
+# older thresholds/ package and is left alone.
+
+# Which pool the model trains on. Three variants exist and all three are
+# supported; dkger_weekly is the default because DK alone offers only ~21
+# independent 25 km spatial blocks, while GER adds 417.
+#   dk_daily      DK native cadence. Domain-matched, but the thinnest pool.
+#   dk_weekly     DK collapsed to GER's Monday anchor. The like-for-like control.
+#   dkger_weekly  both, harmonised. The default.
+variant: dkger_weekly
+
+quality:
+  min_span_years: 5.0
+  min_coverage: 0.50
+  min_month_years: 3
+  min_observed_years: 3.0
+  min_range_m: 0.05
+  # Keep one time series per borehole rather than dropping its neighbours:
+  # 25 of 155 eligible DK wells are second filters in a borehole already present.
+  dedupe_loc_id: true
+  # Median depth to water below terrain, metres. The Odense targets sit at
+  # 1.45-3.02 m and 10 m keeps ~84% of GER / 158 of 207 eligible DK wells.
+  # 5.0 is the reported ablation (~67% of GER, 128 DK).
+  max_depth_water_m: 10.0
+  # GER borehole depth is a different quantity (corr 0.38 with depth to water,
+  # 29% NaN). Off unless you specifically want a construction-depth gate.
+  ger_max_borehole_depth_m: null
+  structural_gap_days: 21
+
+window:
+  # The Odense footprint: installed 2025-11-05..20, running to 2026-06-09.
+  mode: matched
+  matched_start_month: 11
+  matched_start_day: 5
+  matched_stub_months: 7
+  windows_per_well: 6
+  min_stub_obs: 30
+  min_iqr_stub_m: 0.02
+  exclude_stub: true
+  seed: 42
+
+splits:
+  n_folds: 5
+  block_km: 25.0
+  # 5 km is the measured knee: 93% of training wells kept, mean minimum
+  # train-validation distance 19 km (against 2.3 km with no buffer). Set 0 to
+  # rely on block grouping alone. Near-duplicate filters in one borehole are
+  # handled by quality.dedupe_loc_id, not by this.
+  buffer_km: 5.0
+  seed: 0
+  # Odense target centroid; the production model holds out everything within
+  # holdout_radius_km of it (71 of 202 DK wells at 15 km -- expensive, and the
+  # honest price of not training on the neighbours of the wells we predict).
+  odense_lon: 10.4133
+  odense_lat: 55.4128
+  holdout_radius_km: 15.0
+
+statics:
+  # Site descriptors are used at their ACTUAL values -- metres of elevation,
+  # mm/a of recharge. 1.0 = never rank-transform.
+  #
+  # Below 1.0, any numeric feature whose DK-vs-GER rank AUC exceeds this is
+  # replaced by its within-country percentile rank (0.75 would catch Elevation
+  # at 0.89 and GWN1000_GR at 0.78). Off, because the measurement does not
+  # support it: elevation is a real effect in Germany (-0.047 per 100 m, 90% CI
+  # [-0.064, -0.029] over 383 blocks) and unmeasurable in Denmark (CI spans
+  # [-0.75, +0.62] over 17 blocks). The AUC is still reported as a diagnostic.
+  country_auc_max: 1.0
+
+scoring:
+  crps_grid_k: 199
+  depths_m: [0.0, 0.25, 0.5, 1.0]
+
+model:
+  # Family the sklearn route fits per well; also the default 4-parameter torch
+  # head. Analytic pdf and analytic icdf, and the numerically kindest of the
+  # skew-and-tail families.
+  family: johnsonsu
+  # Families fitted per well for the sklearn route to regress toward. The torch
+  # route uses none of these. Add more to sweep sk:* across families without
+  # rebuilding windows, climate and folds (~2-7 min each on the DK+GER pool).
+  label_families: [johnsonsu]
+  n_components: 3
+  trunk:
+    hidden: [128, 128]
+    dropout: 0.1
+  optim:
+    lr: 0.003
+    weight_decay: 0.01
+    batch_size: 128
+    max_epochs: 300
+    patience: 25
+    m_target: 256
+    seed: 0

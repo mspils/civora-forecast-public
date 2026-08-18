@@ -20,6 +20,13 @@ code (``GemsGerCallback``) iterates samples per well via
 ``dataset.cutoffs`` / ``dataset.mw_list`` and can apply
 ``dataset.dynamic_scalers[ts_id]`` itself when absolute-unit metrics are
 wanted.
+
+Because the override replaces the parent's ``predict_step`` wholesale, it
+also has to re-implement the parent's quantile handling: with ``loss:
+pinball`` the model emits ``[B, pred_len, c_out, n_quantiles]``, and the
+override returns the median as the point forecast plus the full band when
+``set_return_quantiles(True)`` has been called -- matching
+``CustomLightningModule``'s contract, minus the scaler round-trip.
 """
 
 import warnings
@@ -28,11 +35,11 @@ import lightning.pytorch as pl
 import numpy as np
 import pandas as pd
 import torch
+from forecastlib.models.LightningWrapper import CustomLightningModule
 from lightning.pytorch.callbacks import EarlyStopping, ModelCheckpoint
 from torch.utils.data import DataLoader, Subset
-
-from forecastlib.models.LightningWrapper import CustomLightningModule
 from tqdm import tqdm
+
 
 class LightningModule_GEMS(CustomLightningModule):
     """CustomLightningModule variant that doesn't pretend to inverse-
@@ -66,7 +73,25 @@ class LightningModule_GEMS(CustomLightningModule):
         # dataset.dynamic_scalers[mw_id] when absolute units are needed.)
         outputs = outputs[:, -self.args.pred_len:, self.target_idx]
         batch_y = batch_y[:, -self.args.pred_len:, self.base_idx]
-        return batch_x, outputs, batch_y
+
+        if self.quantiles is None:
+            return batch_x, outputs, batch_y
+
+        # Quantile (pinball) models: ``outputs`` is [B, pred_len, n_targets,
+        # n_quantiles] -- target_idx indexes the channel axis, which the
+        # quantile axis sits behind, so the slicing above already carried it
+        # through. Mirror the parent's contract so every existing consumer
+        # (predict_per_member, GemsGerCallback, transfer_eval) keeps seeing a
+        # 3-tuple of point predictions, and the bands are opt-in via
+        # ``set_return_quantiles(True)``.
+        #
+        # Without this branch the raw 4-D tensor leaks out and
+        # ``predict_per_member`` dies unpacking ``preds.shape`` into two
+        # values -- so this is required for the pinball arm, not just a nicety.
+        point = outputs[..., self.median_idx]
+        if self.return_quantiles:
+            return batch_x, point, batch_y, outputs
+        return batch_x, point, batch_y
 
 
 def predict_per_member(model, dataset, batch_size=None, num_workers=0, wells=None):

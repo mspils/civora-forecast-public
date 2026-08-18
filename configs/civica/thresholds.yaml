@@ -1,0 +1,109 @@
+# Civica: groundwater threshold-exceedance climatology (DK).
+#
+# "How often does a well with little data rise above threshold tau?" The target
+# is a FREQUENCY, not a trajectory, so nothing here uses a forecast model.
+#
+#   python -m thresholds.inventory --yaml configs/civica/thresholds.yaml
+#
+# Pool facts this config is sized against (measured 2026-08, after the
+# groundwater station filter):
+#   1015 groundwater wells; 207 with >=5 y, 113 with >=8 y, 74 with >=10 y.
+#   Longest groundwater record is 12.4 y -- DK has NO >=15 y groundwater
+#   series. (The 20-36 y records in the raw pool were all stream gauges.)
+#   This rules out return-level / extreme-value regionalisation; only
+#   thresholds crossed at least a few times per record are estimable.
+#   ERA5 covers 2005-2026, i.e. LONGER than every GWL record, which is what
+#   makes climate-anomaly conditioning of a short stub possible at all.
+
+pool:
+  # GWL comes from the RAW observed series, deliberately not from dynamic/ or
+  # dynamic_all/. Those are reindexed onto a daily grid with <=21 d linear
+  # interpolation, which fabricates observations; an exceedance frequency
+  # computed over interpolated days is no longer an empirical frequency.
+  #
+  # Gaps are not filled at all. Measured in the >=8 y donor pool: median
+  # max-gap 244 d, p90 769 d, worst 2246 d, and ~2/3 of missing days sit in
+  # gaps >21 d -- far too much to invent. Instead every statistic is computed
+  # over observed days only, carrying n_obs as a weight. That is defensible
+  # because missingness is close to non-informative here:
+  #   * observed-day rate by month spans only 0.786-0.827 (not seasonal)
+  #   * level percentile before a >21 d gap averages 0.559 (weak level-dependence)
+  # Donor-fill would also be circular: donor-based record extension (M2) is
+  # one of the methods under test.
+  gwl_dir: dataset/denmark_data/dynamic_groundwater
+  # Materialised long-format copy of the above (ts_id, date, gwl), built by
+  # `python -m thresholds.build_pool`. Same values, no interpolation, ~40x
+  # faster to load than walking 1015 CSVs. Scripts fall back to gwl_dir when
+  # it is absent, so it is a cache, not a second source of truth. Rebuild it
+  # after re-downloading GWL; _provenance.json next to it records what went in.
+  parquet: dataset/denmark_data/civica/gwl_observed.parquet
+  # ERA5 is joined at WINDOW level (date-range aggregates for the climate
+  # anomaly features), never per-observation, so the interpolated grid in
+  # dynamic_all/ is not needed for the weather side either.
+  era5_dir: dataset/denmark_data/era5_dk
+  locations_csv: dataset/denmark_data/static/watsonc_locations.csv
+  static_csv: dataset/denmark_data/static/static_features_dk.csv
+  target: GWL
+
+out_dir: logs/civica
+
+quality:
+  # Donor = a well whose own record is long and complete enough that its
+  # empirical distribution can serve as ground truth in the benchmark.
+  # Coverage matters more than raw span: several 12 y records are <50% observed.
+  donor_min_span_years: 8.0
+  # Loose floor only -- guards against near-empty records, not a bias test.
+  # At 0.80 this dropped 40 of the 113 wells with >=8 y, many of them merely
+  # gappy rather than seasonally skewed.
+  donor_min_coverage: 0.50
+  # The real seasonal gate: every calendar month must appear in at least this
+  # many distinct years. A well missing one summer out of eleven passes; a well
+  # that never observes late summer does not.
+  donor_min_month_years: 3
+  donor_min_obs: 1000
+  # Maximum median depth below terrain for a donor, in metres; null = no limit.
+  # Depth-based thresholds ("water within 1 m of the surface") are only physical
+  # for shallow, plausibly unconfined wells. The pool runs from 24 m ABOVE
+  # terrain to 78 m below, and a well screened 42 m down is reporting confined
+  # aquifer pressure -- its distance to the surface says nothing about flooding,
+  # yet it contributes a trivially correct zero to every depth metric and so
+  # inflates apparent skill. Set this (5.0 is a reasonable start) when working
+  # with depth thresholds; leave null for the datum-free well-relative ones.
+  # The five Odense targets sit at 1.45-3.02 m, well inside any such limit.
+  donor_max_depth_m: null
+  # Reported per well, used to flag rather than silently drop.
+  structural_gap_days: 21       # gaps longer than this are "well offline"
+
+thresholds:
+  # Which convention the headline exceedance statistics use.
+  #   well_quantile       - each well's own long-run quantiles. Datum-free and
+  #                         always estimable, but not directly actionable.
+  #   depth_below_terrain - terrainlevel - GWL in meters. Actionable, but adds
+  #                         terrainlevel error to the budget and is undefined
+  #                         for the ~10% of wells whose head sits above terrain.
+  # Both are computed; this selects the headline.
+  primary: well_quantile
+  quantiles: [0.5, 0.8, 0.9, 0.95, 0.98]
+  depths_m: [0.0, 0.25, 0.5, 1.0]
+
+benchmark:
+  # Truncation protocol: hand an estimator only a short stub of a donor well's
+  # record, score its predicted statistics against that well's full record.
+  #
+  # `matched` mode reproduces the real target wells' footprint: the five Odense
+  # sensors were installed 2025-11-05..20 and run to 2026-06-09, i.e. ~7 months
+  # covering one recharge season with no late-summer minimum. That footprint is
+  # not incidental -- it biases the median UP (wet half of the year) and the
+  # upper tail DOWN (one season's p90 is not an 11-year p90), so a single
+  # scaling correction cannot fix both ends.
+  matched_start_month: 11
+  matched_start_day: 5
+  matched_stub_months: 7
+  # `random` mode: uniformly sampled install dates, as a robustness check.
+  stub_months: [3, 7, 12, 24]
+  n_origins: 20                 # synthetic "install dates" per donor well
+  seed: 42
+  min_stub_obs: 60              # a stub with fewer observed days is unusable
+  # Wells sharing a loc_id are multiple filters in one borehole and are near
+  # duplicates; CV must group on this or reported skill is fantasy.
+  group_by: loc_id

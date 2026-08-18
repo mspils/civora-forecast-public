@@ -26,6 +26,13 @@ Run (after a training run exists):
     python transfer_eval.py --run-dir logs/gemsdk_tft/dk_transfer/dynamic/version_0
     python transfer_eval.py --run-dir <dir> --wells DK_12 DK_47 --out skill.csv
 
+ZERO-SHOT GER -> HUSUM: pass ``--husum`` with a GER-trained run to evaluate on
+the harmonized Husum wells instead (all of them held out; requires the run to
+have an explicit ``dynamic_cols_ger`` - runs from before evap_ref was dropped
+from the GER source are rejected):
+
+    python transfer_eval.py --run-dir logs/gemsdk_tft/ger_transfer/dynamic/version_0 --husum
+
 ZERO-SHOT is implemented and is the recommended first validation. FEW-SHOT
 fine-tuning is available as a building block (``lightning_module.finetune_on_well``)
 but is intentionally NOT wired into a one-shot CLI here yet - see
@@ -38,13 +45,24 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
+import forecastlib.utils.metrics as mt
 import numpy as np
 import pandas as pd
-
-import forecastlib.utils.metrics as mt
 from forecastlib.data_provider.data_module import CustomDataModule
 from forecastlib.utils.tools import load_model_settings
-from gemsdk_main import _Dataset_GEMS_DK_Forecast, random_holdout_wells
+
+from dataset import (
+    _GER_KW,
+    _HUS_KW,
+    HUS_DYNAMIC_CANONICAL,
+    Dataset_GEMS,
+    _Dataset_GEMS_DK_Forecast,
+    _Dataset_GEMS_DK_GER_Forecast,
+    _Dataset_GEMS_DK_GER_HUS_Forecast,
+    _Dataset_GEMS_GER_Forecast,
+    _Dataset_GEMS_GER_HUS_Forecast,
+    random_holdout_wells,
+)
 from lightning_module import LightningModule_GEMS, predict_per_member
 
 DEFAULT_METRICS = ["mae", "rmse", "r2", "nse", "bias"]
@@ -76,14 +94,31 @@ def resolve_holdout_wells(args):
     )
 
 
-def build_forecast_set(run_dir, flag="test", full_series=False, device=None):
+def forecast_class_for(run_dir, device=None):
+    """Pick the real-ECMWF-forecast dataset class matching how the run was
+    trained, inferred from the saved ``args.data`` class name. So DK runs get
+    ``_Dataset_GEMS_DK_Forecast``, GER runs ``_Dataset_GEMS_GER_Forecast`` (its
+    train pass uses shift-mode so the per-well scalers fit on the full pre-2013
+    range), and combined runs ``_Dataset_GEMS_DK_GER_Forecast``."""
+    name = str(load_model_settings(Path(run_dir), device).data)
+    has_dk, has_ger = "DK" in name, "GER" in name
+    if has_dk and has_ger:
+        return _Dataset_GEMS_DK_GER_Forecast
+    if has_ger:
+        return _Dataset_GEMS_GER_Forecast
+    return _Dataset_GEMS_DK_Forecast
+
+
+def build_forecast_set(run_dir, flag="test", full_series=False, device=None, forecast_cls=None):
     """Rebuild the data side from the checkpoint via ``CustomDataModule`` and
     return the real-ECMWF-forecast dataset for ``flag`` (default "test").
 
-    ``dataset_class=_Dataset_GEMS_DK_Forecast`` makes ``setup`` build all three
-    splits as forecast datasets: the train pass fits the per-well scalers (the
-    base ``__read_data__`` runs before the forecast windows are laid down), and
-    val/test become the ECMWF-forecast sets ``predict_per_member`` needs.
+    The real-forecast dataset class is auto-detected from the run's saved
+    ``args.data`` (DK / GER / combined) via :func:`forecast_class_for`, unless
+    ``forecast_cls`` is given. Passing it as ``dataset_class`` makes ``setup``
+    build all three splits accordingly: the train pass fits the per-well scalers
+    (the base ``__read_data__`` runs before the forecast windows are laid down),
+    and val/test become the ECMWF-forecast sets ``predict_per_member`` needs.
     ``CustomDataModule`` also restores ``args`` and sets ``timeenc`` from
     ``embed`` - the value the model never saves. ``dataset_class=`` is required
     because the saved ``args.data`` is the class *name*, absent from
@@ -106,21 +141,141 @@ def build_forecast_set(run_dir, flag="test", full_series=False, device=None):
     agree.
     """
     run_dir = Path(run_dir)
+    if forecast_cls is None:
+        forecast_cls = forecast_class_for(run_dir, device=device)
     if not full_series:
         # Canonical path: from_disk handles device + dataset_class for us.
         dm = CustomDataModule.from_disk(
-            run_dir, device=device, dataset_class=_Dataset_GEMS_DK_Forecast)
+            run_dir, device=device, dataset_class=forecast_cls)
     else:
         # from_disk has no hook for the extra eval_full_series flag, so mirror
         # its load_model_settings + load_from_checkpoint path and set the
         # attribute on args before setup() builds the datasets.
         dm_args = load_model_settings(run_dir, device)
-        dm_args.data = _Dataset_GEMS_DK_Forecast
+        dm_args.data = forecast_cls
         dm_args.eval_full_series = True
         checkpoint_path = next((run_dir / "checkpoints").iterdir())
         dm = CustomDataModule.load_from_checkpoint(
             checkpoint_path, map_location=device, args=dm_args)
     return {"train": dm.train_set, "val": dm.val_set, "test": dm.test_set}[flag]
+
+
+# ---------------------------------------------------------------------------
+# Zero-shot GER -> Husum
+# ---------------------------------------------------------------------------
+def husum_wells(hus_root="dataset/groundwater/husum", hus_data="dynamic"):
+    """All Husum ts_ids that have a dynamic CSV (HUS_<id>)."""
+    return sorted(p.stem for p in (Path(hus_root) / hus_data).glob("HUS_*.csv"))
+
+
+def _check_husum_compat(dm_args, hus_root, ger_root=None):
+    """Fail fast on the two silent killers of GER -> Husum transfer.
+
+    1. Dynamic columns: the model's GER feature list must be available in the
+       Husum CSVs (DK/ERA5 schema) - otherwise dataset.py would just drop the
+       missing column with a warning and the seq_x widths would disagree.
+       Catches e.g. evap_ref from checkpoints predating its removal from the
+       GER source vocabulary (_GER_KW drop_cols).
+    2. Categorical statics: the joint dataset fits LabelEncoders on the
+       GER+HUS union. Training fit them on GER alone, so a Husum category
+       UNSEEN in GER would shift the integer mapping of every class behind
+       it and silently corrupt the static inputs. (With husum_harmonize.py's
+       statics this can't happen - the values are verified subsets - but a
+       regenerated static file could break it.)
+
+    Returns the validated dynamic-cols list for the Husum source.
+    """
+    ger_cols = (getattr(dm_args, "dynamic_cols_ger", None)
+                or getattr(dm_args, "dynamic_cols", None))
+    if not ger_cols:
+        raise ValueError(
+            "The run has no dynamic_cols_ger / dynamic_cols in its saved args, "
+            "so it was trained on ALL GER csv columns (incl. GWL_flag), which "
+            "Husum cannot supply. Retrain with an explicit dynamic_cols_ger."
+        )
+    missing = [c for c in ger_cols if c not in HUS_DYNAMIC_CANONICAL]
+    if missing:
+        raise ValueError(
+            f"Model was trained with dynamic cols {missing} that the Husum "
+            f"source cannot supply (available: {sorted(HUS_DYNAMIC_CANONICAL)}). "
+            "Retrain the GER model without them (yaml dynamic_cols_ger)."
+        )
+
+    if ger_root is None:
+        ger_root = getattr(dm_args, "root_path", "dataset/GEMS-GER_data")
+    ger_static = pd.read_csv(Path(ger_root) / _GER_KW["static_filename"], index_col=0)
+    hus_static = pd.read_csv(Path(hus_root) / _HUS_KW["static_filename"], index_col=0)
+    for col in Dataset_GEMS.CATEGORICAL_COLS:
+        if col not in ger_static.columns or col not in hus_static.columns:
+            continue
+        new = set(hus_static[col].astype(str)) - set(ger_static[col].astype(str))
+        if new:
+            raise ValueError(
+                f"Husum static column {col} has categories unseen in GER: "
+                f"{sorted(new)}. The joint LabelEncoder would remap the GER "
+                "classes and corrupt the model's static inputs."
+            )
+    return list(ger_cols)
+
+
+def build_husum_eval_set(run_dir, device=None, full_series=False,
+                         hus_root="dataset/groundwater/husum", hus_data="dynamic"):
+    """Real-ECMWF-forecast test set for zero-shot evaluation of a GER- or
+    combined(DK+GER)-trained run on the Husum wells.
+
+    The Husum source is appended to the run's own training sources
+    (auto-detected from the saved ``args.data`` class name) so the
+    categorical encoders / static scaler are fit on the same union as during
+    training plus Husum - after :func:`_check_husum_compat` this reproduces
+    the training encoding exactly, up to the (negligible: 4 wells among
+    thousands) shift the extra Husum rows add to the static scaler.
+
+    Every HUS_* well is appended to ``holdout_wells``: the train pass then
+    only fits their per-well scalers (on their own history - the honest
+    "newly-instrumented well" semantics; ``holdout_history_days`` from the
+    saved args applies if the run used it) and the test split carries their
+    full series. The run's original holdout wells stay held out, so its own
+    numbers from the same dataset remain comparable.
+
+    Mirrors the ``full_series`` construction path of :func:`build_forecast_set`
+    (load settings, override args, restore via ``load_from_checkpoint``).
+    """
+    run_dir = Path(run_dir)
+    dm_args = load_model_settings(run_dir, device)
+
+    hus_ids = husum_wells(hus_root, hus_data)
+    if not hus_ids:
+        raise FileNotFoundError(
+            f"No HUS_*.csv under {hus_root}/{hus_data} - run "
+            "preprocessing_scripts/husum_harmonize.py first."
+        )
+
+    name = str(getattr(dm_args, "data", ""))
+    is_combined = "DK" in name and "GER" in name
+    if is_combined:
+        # combined runs already carry gems_dk_root / gems_ger_root (or their
+        # defaults); the GER static path for the compat check comes from there.
+        ger_root = getattr(dm_args, "gems_ger_root", "dataset/GEMS-GER_data")
+        dm_args.data = _Dataset_GEMS_DK_GER_HUS_Forecast
+    else:
+        # single-source GER run: its root_path doubles as the GER source root.
+        ger_root = getattr(dm_args, "root_path", "dataset/GEMS-GER_data")
+        dm_args.gems_ger_root = ger_root
+        dm_args.gems_ger_data = getattr(dm_args, "data_path", "dynamic")
+        dm_args.data = _Dataset_GEMS_GER_HUS_Forecast
+
+    dm_args.dynamic_cols_hus = _check_husum_compat(dm_args, hus_root, ger_root)
+    dm_args.gems_hus_root = str(hus_root)
+    dm_args.gems_hus_data = hus_data
+    held = set(getattr(dm_args, "holdout_wells", None) or [])
+    dm_args.holdout_wells = sorted(held | set(hus_ids))
+    if full_series:
+        dm_args.eval_full_series = True
+
+    checkpoint_path = next((run_dir / "checkpoints").iterdir())
+    dm = CustomDataModule.load_from_checkpoint(
+        checkpoint_path, map_location=device, args=dm_args)
+    return dm.test_set
 
 
 # ---------------------------------------------------------------------------
@@ -226,7 +381,7 @@ def per_well_aggregate_metrics(series_df: pd.DataFrame, metric_names=DEFAULT_MET
         row = {name: float(np.asarray(fn(true, pred)).reshape(-1)[0]) for name, fn in metric_fns.items()}
         # Share of this well's forecasts inside the ensemble min/max envelope.
         row["in_envelope"] = float(np.nanmean(env))
-        row["n"] = int(len(true))
+        row["n"] = len(true)
         rows[ts_id] = row
     return pd.DataFrame.from_dict(rows, orient="index").sort_index()
 
@@ -247,6 +402,58 @@ def zero_shot_eval(model, test_ds, wells=None, metric_names=DEFAULT_METRICS,
     step_metrics = per_well_step_metrics(series, metric_names)
     agg_metrics = per_well_aggregate_metrics(series, metric_names)
     return df, series, step_metrics, agg_metrics
+
+
+def predict_well(model, ts_id, *, dataset=None, run_dir=None, flag="test",
+                 full_series=True, batch_size=None, num_workers=0):
+    """Ensemble predictions for a single well.
+
+    Pass either a pre-built *dataset* (a :class:`~dataset.Dataset_GEMS_Forecast`
+    that was already set up — no data re-read) **or** a *run_dir* to load one
+    via :func:`build_forecast_set`.
+
+    The static scaler and label encoders must be fitted on the full set of
+    wells (as done during training) to keep normalisation consistent with what
+    the model saw. Building the dataset therefore still reads every well's
+    static CSV row, but only *ts_id*'s samples are passed through the model
+    (via :func:`~lightning_module.predict_per_member`'s ``wells=`` filter).
+    When ``dataset`` is supplied that loading work is avoided entirely, making
+    repeated single-well queries essentially free.
+
+    Parameters
+    ----------
+    model : LightningModule_GEMS
+        Trained model (on the same dataset family as *dataset*).
+    ts_id : str
+        Well identifier — must appear in ``dataset.mw_list``.
+    dataset : Dataset_GEMS_Forecast, optional
+        Pre-built forecast dataset. Pass this to skip dataset construction.
+    run_dir : path-like, optional
+        Checkpoint directory; used when *dataset* is ``None``.
+    flag : str
+        Which split to use when building from *run_dir* (default ``"test"``).
+    full_series : bool
+        When building from *run_dir*: expose the whole well record across all
+        years so forecast origins span the full timeline (default ``True``).
+        Set ``False`` for strict held-out evaluation.
+    batch_size, num_workers : passed to the DataLoader.
+
+    Returns
+    -------
+    pd.DataFrame
+        Output of :func:`~lightning_module.predict_per_member` restricted to
+        *ts_id*. Index levels:
+        ``(ts_id, forecast_origin, member, forecast_step)``; columns ``pred``
+        and ``true`` in metres of GWL.  Compatible with
+        :func:`ensemble_to_series`.
+    """
+    if dataset is None and run_dir is None:
+        raise ValueError("Supply either dataset= or run_dir=.")
+    if dataset is None:
+        dataset = build_forecast_set(run_dir, flag=flag, full_series=full_series)
+    return predict_per_member(
+        model, dataset, batch_size=batch_size, num_workers=num_workers, wells=[ts_id]
+    )
 
 
 def few_shot_notes() -> str:
@@ -289,6 +496,14 @@ def main():
                    help="Evaluate over every well's WHOLE record instead of the "
                         "test slice (leaky: overlaps the training period; for "
                         "exploration / continuous-series inference).")
+    p.add_argument("--husum", action="store_true",
+                   help="Zero-shot GER -> Husum: build the joint GER+HUS "
+                        "forecast set with every HUS_* well held out and "
+                        "evaluate on the Husum wells (requires a GER-trained "
+                        "run with an explicit dynamic_cols_ger).")
+    p.add_argument("--husum-root", default="dataset/groundwater/husum",
+                   help="Root of the harmonized Husum source (default: "
+                        "dataset/groundwater/husum).")
     p.add_argument("--out", type=Path, default=None,
                    help="Optional CSV for the per-(well, forecast_step) metrics.")
     p.add_argument("--curve-out", type=Path, default=None,
@@ -305,14 +520,24 @@ def main():
           f"seq_len={model.args.seq_len} pred_len={model.args.pred_len} "
           f"data={model.args.data}")
 
-    ds = build_forecast_set(args.run_dir, flag="test",
-                            full_series=args.full_series, device=args.device)
-    held = resolve_holdout_wells(ds.args)
-    print(f"[transfer_eval] {len(held)} holdout wells; "
-          f"{len(ds.mw_list)} wells have forecast windows in the test set.")
+    if args.husum:
+        ds = build_husum_eval_set(args.run_dir, device=args.device,
+                                  full_series=args.full_series,
+                                  hus_root=args.husum_root)
+        target_wells = args.wells or husum_wells(args.husum_root)
+        with_windows = [w for w in target_wells if w in ds.mw_list]
+        print(f"[transfer_eval] GER -> Husum zero-shot: {len(with_windows)}/"
+              f"{len(target_wells)} Husum wells have forecast windows in the test set.")
+    else:
+        ds = build_forecast_set(args.run_dir, flag="test",
+                                full_series=args.full_series, device=args.device)
+        target_wells = args.wells
+        held = resolve_holdout_wells(ds.args)
+        print(f"[transfer_eval] {len(held)} holdout wells; "
+              f"{len(ds.mw_list)} wells have forecast windows in the test set.")
 
     _df, series, step_metrics, agg_metrics = zero_shot_eval(
-        model, ds, wells=args.wells, metric_names=args.metrics,
+        model, ds, wells=target_wells, metric_names=args.metrics,
         batch_size=args.batch_size, num_workers=args.num_workers,
     )
     curve = skill_by_step(step_metrics, args.metrics)
@@ -324,10 +549,10 @@ def main():
         print(curve.loc[reps].round(4))
     print("(one row per lead step; full per-step x per-well detail via --out)")
 
-    print(f"\n=== Aggregated per-well skill (all issuances x lead steps pooled) ===")
+    print("\n=== Aggregated per-well skill (all issuances x lead steps pooled) ===")
     print("Mean over wells:")
     print(agg_metrics.drop(columns=["n"]).mean().round(4).to_string())
-    print(f"(defined even for single-issuance wells; per-well detail via --agg-out)")
+    print("(defined even for single-issuance wells; per-well detail via --agg-out)")
 
     if args.out:
         step_metrics.to_csv(args.out)
