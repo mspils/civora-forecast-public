@@ -182,7 +182,21 @@ outliers_sdc = detect_seasonal_decompose(df)
 
 # === COMBINE + WRITE CLEANED PER-WELL FILES ===========================
 out_dir.mkdir(parents=True, exist_ok=True)
-removed_records = []   # rows for the audit log
+
+# Seed from existing logs so a re-run resumes where it left off.
+removed_records = (
+    pd.read_csv(removed_log, parse_dates=["date"]).to_dict("records")
+    if removed_log.exists() else []
+)
+review_records = []
+existing_review = {}
+if INTERACTIVE:
+    _review_path = out_dir / "review_answers.csv"
+    if _review_path.exists():
+        _rdf = pd.read_csv(_review_path)
+        existing_review = _rdf.set_index("ts_id")[["n_outliers_detected", "answer"]].to_dict("index")
+        print(f"Resuming: {len(existing_review)} wells already reviewed, skipping those.")
+
 n_wells_with_outliers = 0
 n_wells_cleaned = 0
 
@@ -203,21 +217,49 @@ for col in df.columns:
     n_wells_with_outliers += 1
     outlier_dates = df.index[significant]
 
+    # Skip wells already reviewed in a previous run (log entry + figure both present).
+    if col in existing_review and (
+        (fig_outlier_path / f"{col}_outliers.png").exists()
+        or (fig_no_outlier_path / f"{col}_outliers.png").exists()
+    ):
+        stored = existing_review[col]
+        review_records.append({
+            "ts_id": col,
+            "n_outliers_detected": stored["n_outliers_detected"],
+            "answer": stored["answer"],
+        })
+        if stored["answer"] in ("y", "m"):
+            n_wells_cleaned += 1
+        continue
+
     # Decide whether to remove.
     if INTERACTIVE:
-        plt.figure(figsize=(7, 4))
-        plt.plot(df.index, df[col], label="Original", linewidth=1)
-        plt.scatter(outlier_dates, df[col][significant], color="red",
-                    label="Outliers", zorder=5)
-        plt.title(f"Outliers in {col}")
-        plt.legend()
-        plt.tight_layout()
-        plt.show()
-        while True:
-            ans = input(f"Replace {int(significant.sum())} outliers in {col} with NaN? (y/n): ").strip().lower()
-            if ans in ("y", "n"):
-                break
-        remove = ans == "y"
+        fig, ax = plt.subplots(figsize=(7, 4))
+        ax.plot(df.index, df[col], label="Original", linewidth=1)
+        ax.scatter(outlier_dates, df[col][significant], color="red",
+                   label="Outliers", zorder=5)
+        ax.set_title(
+            f"{col} — {int(significant.sum())} outliers  |  y = remove  m = remove (more missed)  n = skip"
+        )
+        ax.legend()
+        fig.tight_layout()
+
+        answer = []
+
+        def on_key(event, _answer=answer, _fig=fig):
+            if event.key in ("y", "m", "n"):
+                _answer.append(event.key)
+                plt.close(_fig)
+
+        fig.canvas.mpl_connect("key_press_event", on_key)
+        plt.show()  # blocks until the figure is closed
+        key = answer[0] if answer else "n"
+        remove = key in ("y", "m")
+        review_records.append({
+            "ts_id": col,
+            "n_outliers_detected": int(significant.sum()),
+            "answer": key,            # y = ok, m = more missed, n = skipped
+        })
     else:
         remove = AUTO_REMOVE
 
@@ -268,6 +310,13 @@ for ts_id, src in well_paths.items():
 if removed_records:
     log_df = pd.DataFrame(removed_records).sort_values(["ts_id", "date"])
     log_df.to_csv(removed_log, index=False)
+
+if review_records:
+    review_log = out_dir / "review_answers.csv"
+    review_df = pd.DataFrame(review_records)
+    review_df.to_csv(review_log, index=False)
+    n_more = (review_df["answer"] == "m").sum()
+    print(f"Review log:    {review_log}  ({n_more} wells flagged as 'more outliers missed')")
 
 print(
     f"\nDone. {n_wells_with_outliers} wells had outliers; "
