@@ -60,6 +60,8 @@ class TorchDistribution(Model):
     def __init__(self, head: str = "gaussian", cfg=None, run_dir=None):
         self.head_name = head
         self.name = f"nn:{head}"
+        if cfg is not None:
+            self.name += heads_mod.build(head, cfg).name_suffix
         self.cfg = cfg
         self.run_dir = run_dir
         self.module_: CivicaLitModule | None = None
@@ -76,7 +78,8 @@ class TorchDistribution(Model):
 
         self.module_ = CivicaLitModule(
             n_features=train.x.shape[1], head_name=self.head_name, cfg=cfg,
-            pooled_y=pooled, feature_stats=train.x)
+            pooled_y=pooled, feature_stats=train.x,
+            run_info=getattr(self, "run_info", None))
 
         train_ds = ds.StubCaseDataset(inner_tr, m_target=o.m_target, mode="train",
                                       seed=o.seed)
@@ -135,7 +138,7 @@ class TorchDistribution(Model):
     def restore(self, path, cfg):
         blob = torch.load(path / "module.pt", map_location="cpu", weights_only=False)
         self.head_name = blob["head"]
-        self.name = f"nn:{self.head_name}"
+        self.name = f"nn:{self.head_name}" + heads_mod.build(blob["head"], cfg).name_suffix
         self.module_ = CivicaLitModule(n_features=blob["n_features"],
                                        head_name=blob["head"], cfg=cfg)
         self.module_.load_state_dict(blob["state_dict"])

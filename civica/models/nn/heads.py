@@ -99,6 +99,10 @@ def set_bias(linear: nn.Linear, values, ranges) -> None:
 
 class Head(nn.Module, abc.ABC):
     spec: ClassVar[HeadSpec]
+
+    #: Appended to the scoreboard name when a head has a shape-defining
+    #: hyperparameter. Empty for heads whose configuration is fixed.
+    name_suffix: str = ""
     N_PARAMS: ClassVar[int] = 0
     HAS_DENSITY: ClassVar[bool] = True
     PARAM_NAMES: ClassVar[tuple[str, ...]] = ()
@@ -230,6 +234,17 @@ class MixtureHead(Head):
         self.c = n_components
         self.entropy_bonus = entropy_bonus
         self.N_PARAMS = 3 * n_components
+
+    @property
+    def name_suffix(self) -> str:
+        """Component count, so ``nn:mdn3`` and ``nn:mdn5`` are different models.
+
+        Predictions are replaced by model name, and the superseded-rows archive
+        only triggers on a case-table mismatch -- so without this, re-running the
+        mixture with a different component count silently overwrites the previous
+        result with no warning and no way back.
+        """
+        return str(self.c)
 
     def forward(self, raw):
         c = self.c

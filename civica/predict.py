@@ -4,13 +4,21 @@ Five sensors installed 2025-11-05..20 with seven months of record, plus
 ``DK_28399`` nearby, which ran 2019-2021. Everything upstream exists to make this
 one prediction defensible.
 
-**The training set excludes the neighbourhood.** Every well within
-``holdout_radius_km`` of the target centroid is dropped before fitting. That is
-expensive -- roughly a third of the eligible Danish wells sit inside 15 km of
-Odense -- and it is the honest price of not training on the immediate neighbours
-of the wells being predicted. Both models are produced and the gap between them
-is reported as a result in its own right, because that gap *is* the value of
-local data.
+**The production model uses every well, including the neighbours.** That is the
+right default and it took a correction to get to. Cross-validation already
+answers "can this generalise to a location it has never seen" -- buffered spatial
+blocks, neighbours within 5 km dropped from each training fold. Making the
+production model re-prove it costs 48 of 130 Danish wells, including several
+within 3-4 km of the targets in the same aquifer, and buys nothing: the targets
+have no measured climatology, so a neighbour's record is information, not
+leakage. Excluding it is the opposite of what a hydrologist would do.
+
+The neighbour-free model is still fitted, and the **gap between the two is
+reported**, because it answers a question a reader should ask: how much of this
+estimate rests on local data? If they agree, the prediction is carried by the
+regional signal and would transfer to a new site. If they diverge, it is carried
+by the neighbours -- still valid, but it means a sensor somewhere new would be
+predicted less well.
 
 **``DK_28399`` is a free holdout.** Its 2.74-year record is below the training
 gate, so it was never a training well. Truncating it to the Odense footprint and
@@ -72,7 +80,7 @@ def build_target_cases(cfg: Config, variant: str, targets=TARGETS,
     df = pool.load_variant(variant, wells=list(targets))
     series = pool.as_series(df)
 
-    from civica.climate import Climate
+    from civica.climate import ANTECEDENT_YEARS, Climate
     climate = Climate()
 
     rows = []
@@ -94,9 +102,12 @@ def build_target_cases(cfg: Config, variant: str, targets=TARGETS,
         iqr = float(np.subtract(*np.percentile(s.to_numpy(), [75, 25])))
         anom = climate.anomaly(well, meta["source"], meta["lon"], meta["lat"],
                                s.index.min(), s.index.max())
+        ante = {y: climate.antecedent(well, meta["source"], meta["lon"], meta["lat"],
+                                      s.index.min(), y).z
+                for y in ANTECEDENT_YEARS}
         feats = features.stub_features(
             s, terrain_m=meta["terrain_m"], z_recharge=anom.z,
-            cadence_days=meta["cadence_days_median"])
+            cadence_days=meta["cadence_days_median"], antecedent=ante)
         rows.append({
             "case_id": -abs(hash(well)) % (2**31), "variant": variant, "well": well,
             "source": meta["source"], "site_id": meta["site_id"],
@@ -106,6 +117,7 @@ def build_target_cases(cfg: Config, variant: str, targets=TARGETS,
             "target_lo": int(lo), "target_hi": int(lo + len(s)),
             "n_well": full_n, "n_target": len(s),
             "z_recharge": anom.z, "pct": anom.pct, "n_ref_years": anom.n_ref_years,
+            **{f"z_ante_{y}y": v for y, v in ante.items()},
             **{f"f_{k}": v for k, v in feats.items()},
         })
     return pd.DataFrame(rows)
@@ -139,7 +151,7 @@ def _manifest(cfg: Config, case_tag: str, model_name: str, cases, exclude_odense
 
 
 def fit_production(cfg: Config, case_tag: str, model_name: str,
-                   *, exclude_odense: bool = True, save: bool = True):
+                   *, exclude_odense: bool = False, save: bool = True):
     """Fit the production model on the whole (optionally Odense-free) set.
 
     This is a different model from anything cross-validation produced: each CV
@@ -155,7 +167,8 @@ def fit_production(cfg: Config, case_tag: str, model_name: str,
     model = registry.build(model_name, cfg).fit(batch, cfg)
 
     if save:
-        out = paths.final_model(case_tag, model_name)
+        out = paths.final_model(case_tag, model_name
+                                + ("__no_neighbours" if exclude_odense else ""))
         model.save(out)
         (out / "manifest.json").write_text(json.dumps(
             _manifest(cfg, case_tag, model_name, cases, exclude_odense), indent=2))
@@ -164,7 +177,7 @@ def fit_production(cfg: Config, case_tag: str, model_name: str,
 
 
 def load_production(cfg: Config, case_tag: str, model_name: str,
-                    *, exclude_odense: bool = True):
+                    *, exclude_odense: bool = False):
     """Load a saved production model, or None if absent or stale.
 
     Stale means: built from a different case table, a different config, or a
@@ -174,7 +187,8 @@ def load_production(cfg: Config, case_tag: str, model_name: str,
     """
     from civica.models import registry
 
-    out = paths.final_model(case_tag, model_name)
+    out = paths.final_model(case_tag, model_name
+                            + ("__no_neighbours" if exclude_odense else ""))
     man_path = out / "manifest.json"
     if not man_path.exists():
         return None
@@ -199,7 +213,7 @@ def load_production(cfg: Config, case_tag: str, model_name: str,
 
 
 def production_model(cfg: Config, case_tag: str, model_name: str,
-                     *, exclude_odense: bool = True, refit: bool = False):
+                     *, exclude_odense: bool = False, refit: bool = False):
     """The production model: loaded if it is there and fresh, else fitted once."""
     if not refit:
         model = load_production(cfg, case_tag, model_name,
@@ -211,7 +225,7 @@ def production_model(cfg: Config, case_tag: str, model_name: str,
 
 
 def predict(cfg: Config, case_tag: str, model_name: str, targets=TARGETS,
-            *, exclude_odense: bool = True, refit: bool = False
+            *, exclude_odense: bool = False, refit: bool = False
             ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Quantile curves and depth-exceedance curves for the target wells."""
     variant = paths.pool_variant(case_tag)
@@ -275,12 +289,42 @@ def predict(cfg: Config, case_tag: str, model_name: str, targets=TARGETS,
     return est, curves
 
 
+def local_data_value(cfg: Config, case_tag: str, model_name: str,
+                     targets=TARGETS, *, refit: bool = False) -> pd.DataFrame:
+    """How much of each target's estimate rests on nearby wells.
+
+    Predicts twice -- once with every well, once with the target neighbourhood
+    removed -- and reports the difference per well and quantile. Small
+    differences mean the estimate is carried by the regional and German signal
+    and would transfer to a new site; large ones mean it leans on the
+    neighbours, which is legitimate but bounds how well a sensor somewhere new
+    could be predicted.
+    """
+    with_all, _ = predict(cfg, case_tag, model_name, targets,
+                          exclude_odense=False, refit=refit)
+    without, _ = predict(cfg, case_tag, model_name, targets,
+                         exclude_odense=True, refit=refit)
+    cols = [c for c in with_all.columns if c.startswith("depth_q")]
+    a = with_all.set_index("well")[cols]
+    b = without.set_index("well")[cols].reindex(a.index)
+    out = (a - b).add_suffix("_delta")
+    out.insert(0, "max_abs_delta_m", (a - b).abs().max(axis=1))
+    return out.round(4)
+
+
 def holdout_report(cfg: Config, case_tag: str, model_name: str,
-                   well: str = "DK_28399") -> pd.DataFrame:
+                   well: str = "DK_28399", *, exclude_odense: bool = False,
+                   refit: bool = False) -> pd.DataFrame:
     """Score one real well end-to-end: truncate to the footprint, predict, compare.
 
     The only genuinely out-of-sample check on a Danish well. Its record is below
-    the training gate, so it was never a training case by construction.
+    the training gate, so it was never a training case by construction rather
+    than by any radius -- which is what keeps it usable however the production
+    model is fitted.
+
+    One row per stub window, and the window is *identified*: matched mode
+    generates one per feasible install year, so a bare row of metrics cannot be
+    read without knowing which seven months produced it.
     """
     from civica.models import base
 
@@ -289,17 +333,53 @@ def holdout_report(cfg: Config, case_tag: str, model_name: str,
     if well not in inv.index:
         return pd.DataFrame()
 
-    model = production_model(cfg, case_tag, model_name, exclude_odense=True)
+    model = production_model(cfg, case_tag, model_name,
+                             exclude_odense=exclude_odense, refit=refit)
     holdout = cases_mod.build(cfg, variant, wells_subset=[well], progress=False)[0]
     if holdout.empty:
         return pd.DataFrame()
 
     batch = batching.build_batch(holdout, cfg, case_tag)
     scored = base.score(model, batch, cfg)
-    scored["note"] = (f"{well}: {inv.loc[well, 'span_years']:.2f} y of record. "
-                      "A truth this short is itself an uncertain estimate of a "
-                      "climatology; read the sign, not the third decimal.")
+
+    # Which window each row is. Without these the rows are unreadable.
+    ident = holdout.set_index("case_id")[
+        ["stub_start", "stub_end", "n_stub", "n_target",
+         "med_stub_m", "iqr_stub_m", "z_recharge"]]
+    scored = scored.join(ident, on="case_id")
+    scored.insert(1, "neighbours_used", not exclude_odense)
+    scored["span_years"] = float(inv.loc[well, "span_years"])
     return scored
+
+
+def holdout_comparison(cfg: Config, case_tag: str, model_name: str,
+                       well: str = "DK_28399", *, refit: bool = False) -> pd.DataFrame:
+    """``DK_28399`` scored with and without the target neighbourhood.
+
+    The only place where truth and the neighbour question exist together. The
+    six Odense targets have no measured climatology, so comparing predictions
+    there bounds how much the answer *depends* on local data but cannot say
+    which answer is better. This well has 2.74 years of real record and sits
+    ~300 m from the targets, so here the difference is an accuracy difference.
+
+    Read it with the caveat that 2.74 years is itself an uncertain estimate of a
+    climatology -- the sign is informative, the third decimal is not.
+    """
+    frames = []
+    for excl in (False, True):
+        f = holdout_report(cfg, case_tag, model_name, well,
+                           exclude_odense=excl, refit=refit)
+        if not f.empty:
+            frames.append(f)
+    if not frames:
+        return pd.DataFrame()
+
+    d = pd.concat(frames, ignore_index=True)
+    keep = ["stub_start", "n_stub", "neighbours_used", "crps_m", "nll_y",
+            "cover80", "cover90"] + [c for c in d.columns if c.startswith("err_q")]
+    wide = d[[c for c in keep if c in d.columns]].copy()
+    wide["stub_start"] = pd.to_datetime(wide["stub_start"]).dt.date
+    return wide.sort_values(["stub_start", "neighbours_used"]).reset_index(drop=True)
 
 
 def write(est: pd.DataFrame, curves: pd.DataFrame) -> None:

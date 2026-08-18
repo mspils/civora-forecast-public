@@ -55,6 +55,13 @@ def overview() -> pd.DataFrame:
     return registry.inventory()
 
 
+def runs(include_orphans: bool = True) -> pd.DataFrame:
+    """Lightning run directories tied to the results they produced."""
+    from civica.models import registry
+
+    return registry.runs(include_orphans=include_orphans)
+
+
 def gap(case_tag: str, source: str | None = None) -> pd.DataFrame:
     """Train vs held-out CRPS per model -- how much each one overfits."""
     from civica.models import registry

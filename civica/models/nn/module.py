@@ -25,8 +25,16 @@ from civica.models.nn.nets import Trunk
 class CivicaLitModule(L.LightningModule):
     def __init__(self, n_features: int, head_name: str, cfg,
                  pooled_y: np.ndarray | None = None,
-                 feature_stats: np.ndarray | None = None):
+                 feature_stats: np.ndarray | None = None,
+                 run_info: dict | None = None):
         super().__init__()
+        # ``run_info`` carries which case set, model and fold this fit belongs
+        # to. It rides in Lightning's own hparams.yaml rather than a sidecar
+        # file, so there is one artefact to keep in sync and it survives a
+        # checkpoint round-trip. Re-running a fold adds version_1, version_2...
+        # and without this there is no way to tell which training curve produced
+        # the predictions currently on disk. The *outcome* is not duplicated
+        # here -- metrics.csv already holds val/crps_m per epoch.
         self.save_hyperparameters(ignore=["cfg", "pooled_y", "feature_stats"])
         self.cfg = cfg
         self.head = heads_mod.build(head_name, cfg)

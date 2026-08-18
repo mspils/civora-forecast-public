@@ -206,15 +206,21 @@ def _attach_climate(cases: pd.DataFrame, inv: pd.DataFrame, *, progress=True) ->
     win = cases[["well", "source", "stub_start", "stub_end"]].copy()
     win = win.join(coords, on="well")
     anom = climate_mod.Climate().frame(win, progress=progress)
-    return cases.join(anom[["z_recharge", "value_mm", "n_ref_years", "pct", "backend"]])
+    keep = ["z_recharge", "value_mm", "n_ref_years", "pct", "backend"]
+    keep += [c for c in anom.columns if c.startswith(("z_ante_", "pct_ante_"))]
+    return cases.join(anom[keep])
 
 
 def _attach_features(cases: pd.DataFrame, inv: pd.DataFrame, stubs) -> pd.DataFrame:
     cadence = inv.set_index("well")["cadence_days_median"].to_dict()
+    from civica.climate import ANTECEDENT_YEARS
+
     feats = [
         features.stub_features(
             stub, terrain_m=row.terrain_m, z_recharge=row.z_recharge,
-            cadence_days=cadence.get(row.well, 1.0))
+            cadence_days=cadence.get(row.well, 1.0),
+            antecedent={y: getattr(row, f"z_ante_{y}y", np.nan)
+                        for y in ANTECEDENT_YEARS})
         for stub, row in zip(stubs, cases.itertuples(index=False))
     ]
     fdf = pd.DataFrame(feats).add_prefix("f_")

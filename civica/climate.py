@@ -200,6 +200,10 @@ class BundledBackend:
         return _standardise(total(start, end), ref, self.name)
 
 
+#: Lookback windows, in years, ending where the stub begins.
+ANTECEDENT_YEARS: tuple[int, ...] = (1, 2, 3)
+
+
 class Climate:
     """Routes each well to the backend that can actually cover it."""
 
@@ -210,6 +214,34 @@ class Climate:
         backend = self.era5 if source == "dk" else self.bundled
         return backend.anomaly(well, lon, lat, start, end)
 
+    def antecedent(self, well: str, source: str, lon: float, lat: float,
+                   stub_start, years: int) -> Anomaly:
+        """Recharge anomaly of the ``years`` ending where the stub begins.
+
+        The stub anomaly says how wet the observed window was. It says nothing
+        about the state the aquifer was already in -- and for a system whose
+        variance is roughly half interannual, that matters more than the seven
+        months anyone watched. A well entering its record after three dry years
+        is sitting low in its own long-run distribution, and its short window
+        will understate the median no matter how normal that window's own
+        rainfall was.
+
+        This is the input the model was missing. Measured on the current feature
+        set, the level correction (``shift``) has an out-of-sample R-squared of
+        0.002 on Denmark and 0.008 on Denmark plus Germany -- 27 times the data
+        moved it not at all, which is the signature of a missing variable rather
+        than a missing sample.
+
+        Knowable at deployment: ERA5 covers 2005-2026 and the German series
+        carry their own meteo from 1991, both well before any sensor was
+        installed. Same construction as the stub anomaly -- a z-score against the
+        same calendar window in other years, per well -- so the two are on one
+        scale and the backends stay interchangeable.
+        """
+        stub_start = pd.Timestamp(stub_start)
+        return self.anomaly(well, source, lon, lat,
+                            stub_start - pd.DateOffset(years=years), stub_start)
+
     def frame(self, windows: pd.DataFrame, *, progress: bool = True) -> pd.DataFrame:
         """``windows`` needs well, source, lon, lat, stub_start, stub_end."""
         from tqdm import tqdm
@@ -219,9 +251,14 @@ class Climate:
         for w in tqdm(it, total=len(windows), desc="  climate", disable=not progress,
                       unit="window"):
             a = self.anomaly(w.well, w.source, w.lon, w.lat, w.stub_start, w.stub_end)
-            rows.append({"well": w.well, "stub_start": w.stub_start, "stub_end": w.stub_end,
-                         "backend": a.backend, "z_recharge": a.z, "value_mm": a.value_mm,
-                         "n_ref_years": a.n_ref_years, "pct": a.pct})
+            row = {"well": w.well, "stub_start": w.stub_start, "stub_end": w.stub_end,
+                   "backend": a.backend, "z_recharge": a.z, "value_mm": a.value_mm,
+                   "n_ref_years": a.n_ref_years, "pct": a.pct}
+            for yrs in ANTECEDENT_YEARS:
+                b = self.antecedent(w.well, w.source, w.lon, w.lat, w.stub_start, yrs)
+                row[f"z_ante_{yrs}y"] = b.z
+                row[f"pct_ante_{yrs}y"] = b.pct
+            rows.append(row)
         return pd.DataFrame(rows)
 
 

@@ -82,9 +82,9 @@ def cmd_fit(args) -> None:
             tag = paths.tag(variant, cfg.window.mode)
             for name in registry.expand(args.models, cfg):
                 print(f"final[{tag}] {name}"
-                      f"{'' if args.keep_odense else '  (Odense neighbourhood held out)'}")
+                      f"{'  (neighbourhood held out)' if args.holdout_neighbours else '  (all wells)'}")
                 predict_mod.fit_production(cfg, tag, name,
-                                           exclude_odense=not args.keep_odense)
+                                           exclude_odense=args.holdout_neighbours)
         return
 
     all_preds = []
@@ -144,12 +144,20 @@ def cmd_report(args) -> None:
     if not args.no_predict:
         print(f"\nOdense targets via {args.model}")
         est, curves = predict.predict(cfg, head, args.model,
-                                      exclude_odense=not args.keep_odense,
+                                      exclude_odense=args.holdout_neighbours,
                                       refit=args.refit)
         predict.write(est, curves)
         depth_cols = [c for c in est.columns if c.startswith("depth_q")]
         print(est[["well", "n_stub", "terrain_m", "z_recharge"] + depth_cols]
               .to_string(index=False, float_format=lambda v: f"{v:.2f}"))
+
+        if not args.no_local_value:
+            print("\nvalue of local data: predicted depth with all wells minus "
+                  "the same model with the\n"
+                  f"{cfg.splits.holdout_radius_km:g} km neighbourhood removed "
+                  "(small = the estimate transfers; large = it leans on neighbours)")
+            print(predict.local_data_value(cfg, head, args.model)
+                  .to_string(float_format=lambda v: f"{v:+.3f}"))
 
     print("\nfigures")
     # Pass what is already in hand: all_figures would otherwise re-read the
@@ -216,8 +224,9 @@ def main(argv=None) -> None:
                    help="fit the PRODUCTION model on the whole training set and "
                         "persist it, instead of cross-validating. This is the model "
                         "`report` uses for the target wells.")
-    f.add_argument("--keep-odense", action="store_true",
-                   help="with --final: do NOT hold out wells near the targets")
+    f.add_argument("--holdout-neighbours", action="store_true",
+                   help="with --final: fit WITHOUT wells near the targets (the "
+                        "diagnostic variant; the default uses every well)")
     f.add_argument("--only-folds", default=None, metavar="K[,K...]",
                    help="run a single split instead of the full rotation, e.g. "
                         "--only-folds 0 holds out one fold's blocks (~20%% of "
@@ -233,8 +242,13 @@ def main(argv=None) -> None:
                    help="model used for the target-well predictions")
     r.add_argument("--reference", default="pooled_shape",
                    help="baseline the bootstrap compares every model against")
-    r.add_argument("--keep-odense", action="store_true",
-                   help="do NOT hold out wells near the targets (reports the gap)")
+    r.add_argument("--holdout-neighbours", action="store_true",
+                   help="fit the target model WITHOUT wells near the targets. Off by "
+                        "default: cross-validation already establishes generalisation, "
+                        "and excluding neighbours costs 48 of 130 Danish wells for a "
+                        "deliverable that has no label to leak.")
+    r.add_argument("--no-local-value", action="store_true",
+                   help="skip the with/without-neighbours comparison")
     r.add_argument("--no-predict", action="store_true",
                    help="scoreboard and figures only; skip the target wells")
     r.add_argument("--refit", action="store_true",

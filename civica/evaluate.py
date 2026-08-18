@@ -39,7 +39,15 @@ def block_bootstrap(preds: pd.DataFrame, model_a: str, model_b: str,
     the paired per-case difference is averaged within each drawn block, so the
     interval reflects between-block variation rather than between-case noise.
     """
-    df = preds if source is None else preds[preds["source"] == source]
+    from civica.models.registry import normalise_split
+
+    # Held-out rows only. Predictions now carry train scores too, and pairing on
+    # case_id across both splits would index duplicate labels -- silently
+    # double-counting and mixing fitted with held-out numbers.
+    df = normalise_split(preds)
+    df = df[df["split"] == "val"]
+    if source is not None:
+        df = df[df["source"] == source]
     a = df[df["model"] == model_a].set_index("case_id")[[metric, "block_25km"]]
     b = df[df["model"] == model_b].set_index("case_id")[metric]
     # Always the same keys, so a comparison with no overlap becomes a visible
@@ -88,7 +96,10 @@ def calibration(preds: pd.DataFrame, model: str, source: str | None = None) -> d
     A model whose 90% interval contains 60% of the record is not 'slightly
     optimistic'; it is wrong in the way that matters for a threshold decision.
     """
-    df = preds[preds["model"] == model]
+    from civica.models.registry import normalise_split
+
+    df = normalise_split(preds)
+    df = df[(df["model"] == model) & (df["split"] == "val")]
     if source:
         df = df[df["source"] == source]
     out = {"model": model, "n_cases": len(df)}
@@ -106,7 +117,12 @@ def tail_bias(preds: pd.DataFrame, source: str | None = None) -> pd.DataFrame:
     no single scaling correction can fix both ends -- which is exactly why the
     scale and the shape are modelled separately.
     """
-    df = preds if source is None else preds[preds["source"] == source]
+    from civica.models.registry import normalise_split
+
+    df = normalise_split(preds)
+    df = df[df["split"] == "val"]
+    if source is not None:
+        df = df[df["source"] == source]
     cols = [c for c in df.columns if c.startswith("err_q") and c.endswith("_m")]
     return df.groupby("model")[cols].mean().round(4)
 

@@ -54,8 +54,18 @@ BANNED: frozenset[str] = frozenset({
 
 
 def stub_features(stub: pd.Series, *, terrain_m: float | None,
-                  z_recharge: float, cadence_days: float) -> dict[str, float]:
-    """Descriptors of one stub window. All of them n-expectation-stable."""
+                  z_recharge: float, cadence_days: float,
+                  antecedent: dict[int, float] | None = None) -> dict[str, float]:
+    """Descriptors of one stub window. All of them n-expectation-stable.
+
+    ``antecedent`` maps a lookback in years to the recharge anomaly of the period
+    ending where the stub begins. It answers the question the rest of the feature
+    set cannot: not "how wet was the window I watched" but "what state was the
+    aquifer already in when I started watching". Measured on the current
+    features, the level correction has an out-of-sample R-squared of 0.002 on
+    Denmark and 0.008 on Denmark plus Germany -- 27x the data changed nothing,
+    which is a missing variable, not a missing sample.
+    """
     idx = stub.index
     dur = float((idx.max() - idx.min()).days + 1)
     med = float(stub.median())
@@ -76,7 +86,7 @@ def stub_features(stub: pd.Series, *, terrain_m: float | None,
     start_month = idx.min().month
     has_terrain = terrain_m is not None and np.isfinite(terrain_m)
 
-    return {
+    out = {
         "duration_days": dur,
         "n_obs_stub": float(len(stub)),
         "obs_density": float(len(stub)) / max(dur / max(cadence_days, 1.0), 1.0),
@@ -100,6 +110,13 @@ def stub_features(stub: pd.Series, *, terrain_m: float | None,
         "depth_missing": 0.0 if has_terrain else 1.0,
         "cadence_weekly": 1.0 if cadence_days > 3 else 0.0,
     }
+    # Not `z`: that name holds the standardised stub series above, and rebinding
+    # it here works only by accident of ordering.
+    for years, z_ante in sorted((antecedent or {}).items()):
+        ok = z_ante is not None and np.isfinite(z_ante)
+        out[f"z_ante_{years}y"] = float(z_ante) if ok else 0.0
+        out[f"z_ante_{years}y_missing"] = 0.0 if ok else 1.0
+    return out
 
 
 def check_not_banned(names) -> None:

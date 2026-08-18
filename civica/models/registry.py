@@ -143,6 +143,8 @@ def cross_validate(name: str, cases: pd.DataFrame, folds: pd.DataFrame, cfg,
         # piled every variant and fold into one version counter.
         if hasattr(model, "run_dir"):
             model.run_dir = paths.run_dir(case_tag, name) / f"fold_{fold}"
+            model.run_info = {"case_tag": case_tag, "model": name, "fold": int(fold),
+                              "case_fingerprint": fingerprint}
         model = model.fit(train, cfg)
 
         scored = base.score(model, val, cfg)
@@ -345,3 +347,50 @@ def generalisation_gap(case_tag: str, *, source: str | None = None) -> pd.DataFr
         piv["gap_m"] = piv["val"] - piv["train"]
         piv["gap_pct"] = 100 * piv["gap_m"] / piv["train"]
     return piv.sort_values("val" if "val" in piv else piv.columns[0])
+
+
+def runs(include_orphans: bool = True) -> pd.DataFrame:
+    """Every Lightning run directory, tied to the results it produced.
+
+    The link comes from ``run_info`` inside Lightning's own ``hparams.yaml``;
+    the outcome is read from ``metrics.csv``, which already has it. Directories
+    without ``run_info`` are older runs from before the stamp existed (or the
+    shared ``tmp_*`` paths that predate per-model run directories) -- listed
+    with nulls rather than hidden, because an unmatchable training curve is
+    worth seeing.
+    """
+    import yaml
+
+    root = paths.LOGS / "runs"
+    rows = []
+    for metrics in sorted(root.rglob("metrics.csv")):
+        d = metrics.parent
+        info = {"run_dir": str(d.relative_to(root)), "version": d.name,
+                "modified": pd.Timestamp(metrics.stat().st_mtime, unit="s").floor("s")}
+        hp = d / "hparams.yaml"
+        stamped = False
+        if hp.exists():
+            h = yaml.safe_load(hp.read_text()) or {}
+            info["head"] = h.get("head_name")
+            ri = h.get("run_info") or {}
+            if ri:
+                stamped = True
+                info.update({k: ri.get(k) for k in
+                             ("case_tag", "model", "fold", "case_fingerprint")})
+        if not stamped and not include_orphans:
+            continue
+        try:
+            m = pd.read_csv(metrics)
+            info["epochs"] = int(m["epoch"].max()) + 1 if "epoch" in m else None
+            if "val/crps_m" in m:
+                info["best_val_crps_m"] = float(m["val/crps_m"].min())
+        except Exception:
+            pass
+        rows.append(info)
+    if not rows:
+        return pd.DataFrame(columns=["run_dir", "model"])
+    cols = ["case_tag", "model", "head", "fold", "version", "epochs",
+            "best_val_crps_m", "case_fingerprint", "modified", "run_dir"]
+    df = pd.DataFrame(rows)
+    return df[[c for c in cols if c in df.columns]].sort_values(
+        ["case_tag", "model", "fold"], na_position="last").reset_index(drop=True)
