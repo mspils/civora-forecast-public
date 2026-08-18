@@ -23,6 +23,12 @@ from civica import batching, paths
 from civica.models import base, baselines
 
 
+def _head_names() -> set:
+    from civica.models.nn import heads
+
+    return set(heads.HEADS)
+
+
 def build(name: str, cfg):
     """Instantiate one model from its scoreboard name."""
     if name in baselines.BASELINES:
@@ -33,8 +39,23 @@ def build(name: str, cfg):
         from civica.models import sk_indirect
         return sk_indirect.SklearnIndirect(regressor=variant, family=cfg.model.family)
     if route == "nn":
+        import dataclasses
+        import re
+
         from civica.models.nn import runner
-        return runner.TorchDistribution(head=variant, cfg=cfg)
+
+        # A head may carry a hyperparameter in its name (``mdn5``), so that two
+        # configurations are two models rather than one silently overwriting the
+        # other. That name has to round-trip: it is what is stored in the
+        # predictions, and rebuilding from it must give the same model back.
+        head, digits = variant, ""
+        m = re.fullmatch(r"([a-z_]+)(\d+)", variant)
+        if m and m.group(1) in _head_names():
+            head, digits = m.group(1), m.group(2)
+        if digits and head == "mdn":
+            cfg = dataclasses.replace(
+                cfg, model=dataclasses.replace(cfg.model, n_components=int(digits)))
+        return runner.TorchDistribution(head=head, cfg=cfg)
     raise KeyError(f"unknown model {name!r}")
 
 
