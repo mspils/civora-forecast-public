@@ -270,6 +270,26 @@ class Dataset_GEMS(Dataset):
                 )
             self.STATIC_COLS = [c for c in self.STATIC_COLS if c not in exclude_static]
             self.CATEGORICAL_COLS = [c for c in self.CATEGORICAL_COLS if c not in exclude_static]
+        # Static-feature EXTENSION (yaml: extra_static_cols /
+        # extra_static_cat_cols). The mirror of the exclusion above, and the
+        # only way to ask the opposite question. STATIC_COLS is deliberately
+        # the INTERSECTION that GER, DK and Husum all carry -- it is exactly
+        # Husum's 20 usable columns -- so "train on everything GER actually
+        # has" cannot be expressed by removing anything. Two lists rather than
+        # one because the code cannot tell a categorical from a numeric column
+        # by dtype alone: HYRAUM_HD and HUEK250_K read as integers but are map
+        # unit codes, while Depth is genuinely continuous.
+        extra = list(getattr(args, "extra_static_cols", None) or [])
+        extra_cat = list(getattr(args, "extra_static_cat_cols", None) or [])
+        if extra or extra_cat:
+            known = set(self.STATIC_COLS)
+            self.STATIC_COLS = self.STATIC_COLS + [
+                c for c in [*extra, *extra_cat] if c not in known
+            ]
+            seen_cat = set(self.CATEGORICAL_COLS)
+            self.CATEGORICAL_COLS = self.CATEGORICAL_COLS + [
+                c for c in extra_cat if c not in seen_cat
+            ]
         # When True, the two forecast columns (evaporation_pred /
         # precipitation_pred) are split out of seq_x and concatenated
         # onto seq_x_mark / seq_y_mark instead -- i.e. treated as
@@ -647,6 +667,15 @@ class Dataset_GEMS(Dataset):
             columns=static_df.columns,
             index=static_df.index,
         )
+        # Mean-impute what is still missing -- the fillna the comment above
+        # promises but nothing performed. StandardScaler PRESERVES NaN rather
+        # than filling them, and static_features goes straight into the model
+        # tensor, so one unfilled cell makes the loss NaN. Zero is the training
+        # mean in standardized space. A no-op for the 20-column default (every
+        # source carries all of them); it only starts mattering once sparsely
+        # populated columns like Depth (71% filled in GER) are added through
+        # extra_static_cols.
+        static_df = static_df.fillna(0.0)
 
         # Convenience attrs (kept for callers / callbacks that read them).
         self.ts_ids = all_ts_ids
@@ -660,6 +689,7 @@ class Dataset_GEMS(Dataset):
         self.cutoffs = [0]
         skipped_no_static = 0
         skipped_short = 0
+        skipped_empty_train = 0
         skipped_no_windows = 0
 
         # Stage 3: per-well dynamic processing. Each well's source dict
@@ -835,6 +865,23 @@ class Dataset_GEMS(Dataset):
                     fit_values = df_data.values[: self.holdout_history_days]
                 else:
                     fit_values = df_data.values
+                if len(fit_values) == 0:
+                    # A date-based split (train_end/test_start) can leave a well
+                    # with an EMPTY train slice when its record starts after
+                    # train_end - StandardScaler then raises "Found array with 0
+                    # sample(s)" and takes the whole run down. Such a well can
+                    # never contribute training windows and has no scaler the
+                    # test pass could read back, so skip it and say so loudly
+                    # rather than dying on well 5 of 3200.
+                    warnings.warn(
+                        f"{ts_id}: no rows in the train split "
+                        f"(train_end={getattr(self.args, 'train_end', None)!r}, "
+                        "skipping the well entirely - it cannot be scaled or "
+                        "trained on: its record starts after train_end.",
+                        stacklevel=2,
+                    )
+                    skipped_empty_train += 1
+                    continue
                 self.dynamic_scalers[ts_id] = StandardScaler().fit(fit_values)
                 if is_holdout:
                     continue
@@ -882,7 +929,8 @@ class Dataset_GEMS(Dataset):
                 self.well_data[ts_id]["data_x"] = torch.tensor(scaled, dtype=torch.float32)
 
         # Summary of dropped wells so silent skips become visible.
-        dropped = skipped_no_static + skipped_short + skipped_no_windows
+        dropped = (skipped_no_static + skipped_short + skipped_no_windows
+                   + skipped_empty_train)
         if dropped:
             parts = []
             if skipped_no_static:
@@ -893,6 +941,11 @@ class Dataset_GEMS(Dataset):
                 parts.append(
                     f"{skipped_no_windows} too short for one window "
                     f"(seq_len={self.seq_len}+pred_len={self.pred_len})"
+                )
+            if skipped_empty_train:
+                parts.append(
+                    f"{skipped_empty_train} with an EMPTY train split "
+                    f"(record starts after train_end)"
                 )
             print(f"[{type(self).__name__} {self._flag}] dropped {dropped}/{len(relevant_mws)} wells: "
                   + ", ".join(parts))

@@ -1,0 +1,90 @@
+# Pastas baselines for the 3207 GEMS-GER wells.
+#
+#   python baselines_pastas_ger.py                      # this config is the default
+#   python baselines_pastas_ger.py --workers 16
+#
+# NOT a copy of configs/pastas_husum.yaml. GEMS-GER differs from the Husum
+# source in two ways that both change the right model, and using the Husum
+# settings here produces models that do not fit their own training data.
+#
+# ── 1. WEEKLY, not daily ───────────────────────────────────────────────────
+# GEMS-GER is W-MON, 1669 rows, 1991-01..2022-12. Response-function timescales
+# come out in the series' own time unit, so a spline whose knots sit at 1, 2,
+# 4 ... 1024 steps spans ~3 years on Husum's daily data and ~20 YEARS here --
+# unresolvable at the short end, hopelessly over-parameterised at the long end.
+# Measured on 8 wells spread across the source, median over wells:
+#
+#   recharge  rfunc              train_nse   test_nse
+#   linear    spline                -0.716    -10.603   <- the Husum config
+#   linear    exponential            0.293     -2.125
+#   linear    gamma                  0.554     -0.656
+#   flex      spline                 0.359     -0.196
+#   flex      gamma                  0.417     -0.961
+#
+# ── 2. `linear` overfits a 32-year record ──────────────────────────────────
+# Sweeping the split date separates fit from generalisation, and the answer is
+# not the one the first table suggests (median over the same 8 wells):
+#
+#   recharge/rfunc   test_start   test_wk   train_nse   test_nse
+#   linear/gamma     2012-01-01       574       0.688      -0.917
+#   linear/gamma     2018-01-01       261       0.667      -1.588
+#   flex/spline      2012-01-01       574       0.313       0.115
+#   flex/gamma       2012-01-01       574       0.339       0.209
+#   flex/gamma       2018-01-01       261       0.422       0.174
+#   flex/gamma       2022-01-01        52       0.417      -0.961
+#
+# `linear` wins every in-sample comparison and loses every out-of-sample one --
+# textbook overfitting. `flex` is the only recharge model that is positive on
+# held-out data at all. The Husum choice of `linear` was right for 8-year daily
+# records; it does not survive 32 years of weekly data.
+#
+# ── Caveats to carry into any write-up ─────────────────────────────────────
+# * These are medians over EIGHT wells. The spread across 3207 will be large;
+#   this is a pre-selection, not a guarantee.
+# * test_nse ~0.17 is weak in absolute terms. Reported honestly, the pastas
+#   baseline on GEMS-GER is mediocre -- which is itself worth knowing before
+#   any TFT-vs-pastas claim is made on this source.
+# * Parameters are NOT comparable to the Husum models: different time unit,
+#   different recharge model. The skill metrics are.
+
+data:
+  dynamic_dir: dataset/GEMS-GER_data/dynamic
+
+  # 2018 rather than 2022: the GEMS-GER records END 2022-12-26, so the Husum
+  # value would leave a 52-week test window -- one year, and 2022 at that, the
+  # German drought year. 2018-01-01 gives 261 test weeks while still leaving 27
+  # years to fit on.
+  test_start: "2018-01-01"
+
+  # Raw GEMS-GER column name (this script reads the CSVs directly, before
+  # dataset.py's rename). DWD_evapo_p is POTENTIAL ET, which is what a pastas
+  # recharge model expects -- it estimates actual ET internally.
+  # DWD_evapo_r (actual) is available and selectable via --evap-source.
+  evap_source: DWD_evapo_p
+
+  # Units are handled in baselines_pastas_ger.load_well and are NOT symmetric:
+  # HYRAS_pr is a weekly SUM [mm/week], DWD_evapo_* a daily MEAN [mm/day].
+  # Both are converted to m/day. Verified on 2000-2010 annual totals:
+  # precipitation 552-1328 mm/a, potential ET 582-677 mm/a.
+
+model:
+  model_id: pastas_ger
+  stress_model: recharge
+
+  # See the table above. flex is the only recharge model with positive
+  # held-out skill here; linear is the best in-sample and the worst out.
+  recharge_class: flex
+
+  # gamma over spline: its scale parameters adapt to the weekly step instead of
+  # sitting on knots fixed in step counts.
+  rfunc_class: gamma
+
+  noise_model: true
+
+  # In WEEKS here (the series' step), unlike the Husum config where the same
+  # number means days. 52 = one year of spin-up.
+  warmup: 52
+
+  report: false
+
+log_base: logs/pastas_ger

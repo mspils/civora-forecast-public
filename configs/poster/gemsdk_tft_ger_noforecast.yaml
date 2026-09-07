@@ -187,9 +187,11 @@ defaults:
 # real-ECMWF-forecast counterpart (ger_forecast) and logs realfc_test_* metrics.
 combinations:
   - seq_len:
-      #- 4
-      #- 8
-      - 13
+      # 13 removed 2026-09-03: 31 wins at every horizon and by a wide margin on
+      # the long ones (Husum zero-shot NSE at week 13: 0.508 vs 0.251; GER
+      # holdout median 0.687 vs 0.437). A shorter encoder is not the
+      # newly-instrumented-sensor case either -- that is holdout_history_days.
+      #- 13
       - 31
     pred_len:
       - 30

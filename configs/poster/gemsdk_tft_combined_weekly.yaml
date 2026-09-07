@@ -88,6 +88,51 @@ defaults:
     - sf
   dynamic_cols_ger: *dyn_cols
 
+  # Floor on per-well length in WEEKS. MUST be set explicitly here.
+  # Without it dataset.py derives "long enough that the SMALLEST split holds one
+  # full window": ceil((seq_len 31 + pred_len 30) / 0.1) = 610 weeks ~ 11.7 yr.
+  # The Danish records run 2022-05..2026-06 -- 52..506 weeks, median 142 -- so
+  # every single one of the 474 DK wells was silently dropped and this "combined"
+  # run trained on GER alone. (Confirmed: it ended at the exact same step count
+  # as the GER-only ger_transfer run.) 100 matches gemsdk_tft_ger_transfer.yaml.
+  #
+  # What DK actually contributes at min_length 100 (MEASURED by building the
+  # dataset, not estimated -- the split arithmetic alone gets it wrong):
+  #   train  268 DK wells + 2886 GER   3,219,434 samples
+  #   val     29 DK wells + 2886 GER
+  #   test    32 DK wells + 3207 GER
+  #
+  # The 32 DK test wells are NOT chronological test tails: no DK record is long
+  # enough for one (that needs 0.1*L >= 61, i.e. L >= 610 weeks; DK maxes out at
+  # 506). They are the HELD-OUT DK wells, which keep their full series in test.
+  # So test_* is not GER-only -- filter to MW_* before comparing per-well test
+  # metrics against ger_transfer.
+  #
+  # ** The DK expansion is small. ** 268 extra wells add only +21,482 training
+  # samples over the GER-only run's 3,197,952 -- a +0.67% increase, because the
+  # Danish records are short (median 142 weeks -> ~38 windows each) while the
+  # German ones run 1669 weeks. R2 answers "does the DK expansion help?" with
+  # that 0.67% in hand; a null result is the expected outcome and should be
+  # reported as "DK adds 0.67% more data and changes nothing", not as "pooling
+  # across countries does not work".
+  #
+  # The 29 DK val wells enter val_loss, so early stopping is not on a
+  # byte-identical criterion to the GER-only run.
+  #
+  # The DK pool is already station-filtered: all 474 DK_*.csv are on the
+  # groundwater positive list of preprocessing_scripts/station_filter.py
+  # (1590/2350 locations kept; 0 surface-water gauges present here). The
+  # river-gauge contamination affects earlier analyses, not this dataset.
+  min_length: 100
+
+  # Held-out "new" wells. Same fraction+seed as every other poster run so the
+  # SAME GER wells are held out and R2 stays comparable to R1. Were previously
+  # unset -- sample_holdout defaults to exactly these values, so this pins
+  # existing behaviour rather than changing it. In combined mode the fraction is
+  # applied per source, so ~10% of DK and ~10% of GER are held out.
+  holdout_fraction: 0.1
+  holdout_seed: 42
+
   train_ratio: 0.7
   val_ratio: 0.2
 

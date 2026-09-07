@@ -1,0 +1,338 @@
+# GER only, WEEKLY, TemporalFusionTransformer -- WHAT DOES TRANSFERABILITY COST?
+#
+# Question: how much accuracy does the model give up by restricting itself to
+# the statics that exist EVERYWHERE, rather than everything GEMS-GER carries?
+#
+# This is the general form of the dtm20 ablation, which asked a much narrower,
+# Husum-motivated question: those four columns are exactly the ones
+# husum_harmonize.py recomputes with SAGA on a CopDEM30 crop, so it tested
+# reproducibility of one DEM product, not availability across sources.
+#
+# ONE arm is trained here, not two. The restricted side of the comparison
+# already exists: dataset.STATIC_COLS is the 20 columns in use today, which is
+# EXACTLY the set Husum carries, so `ger_transfer` already IS that arm. This
+# config inherits its defaults verbatim (same holdout fraction and seed -> the
+# same 321 held-out wells, and gemsdk_main seeds each combination with 43), so
+# retraining it would only reproduce it -- as ger_ablation_dtm20's full arm
+# demonstrably did: identical curves to 4 decimals and the same checkpoint
+# name, epoch=4-step=31230.
+#
+#   all_ger  - those 20 PLUS the 27 further columns GEMS-GER has and the other
+#              sources do not, via extra_static_cols (new: the mirror of
+#              exclude_static_cols, which can only remove -- and since
+#              STATIC_COLS is already the intersection, removal cannot express
+#              this question).
+#
+# Compare against ger_transfer, arm for arm (mse_per_var vs mse_per_var, ...).
+#
+# Deliberately NOT in all_ger:
+#   MW_ID / Proj_ID / Operator      identifiers; leakage, not features.
+#   Easting / Northing (EPSG:3035)  raw position -- the model would memorise
+#                                   where a well is instead of learning
+#                                   hydrogeology.
+#
+# In all_ger despite being flagged elsewhere:
+#   DTM20_FA/GC/PLC/PRC/MRI   listed in dataset.INCORRECT_COLS, but that flag
+#                             means "wrong in the DK file" -- DTM20_FA scores
+#                             KS=1.00 between the two sources, i.e. entirely
+#                             disjoint. In GEMS-GER itself they are the native
+#                             DGM20 values, and this arm never touches DK.
+#   EU_MOHP_DSD_*/LP_*        verified to reproduce the GEMS-GER columns
+#                             EXACTLY (r=1.0000, max|delta|=0) by sampling the
+#                             official EU-MOHP rasters. They are unusable for
+#                             DK for an unrelated reason: the product covers
+#                             "europemainland", so the Danish islands are
+#                             absent -- Sjaelland 0% of wells covered, Fyn 44%,
+#                             Jutland 92-98%.
+#   Depth/UpFilter/           well construction, only 45-71% populated. Kept
+#   LoFilter/ScrLength        because they are the most direct hydrogeological
+#                             descriptors in the file; gaps are mean-imputed
+#                             (dataset.py now fills the standardized frame with
+#                             0 after scaling -- until this config that fillna
+#                             was promised in a comment but never performed, and
+#                             a sparse column would have produced a NaN loss).
+#
+# GER-only, so score on the GER test set. The plain --target ger form covers
+# ger_transfer (the comparison partner) as well -- it has no GER-target results
+# yet either, since --ger did not exist before:
+#   python gemsdk_main.py --yaml configs/poster/gemsdk_tft_ger_ablation_statics.yaml --gpu 1
+#   python poster/eval_batch.py --target ger --device cuda:1
+
+defaults:
+  model_id: gemsdk_tft_ger_ablation_statics
+  model: TemporalFusionTransformer
+
+  seq_len: 31
+  label_len: 8          # <= shortest swept seq_len (13)
+  itr: 1
+  log_dir: logs/poster/ger_ablation_statics  # overridden per arm below
+
+  num_workers: 10
+  train_epochs: 50
+  batch_size: 512
+  patience: 3
+  learning_rate: 0.0001
+  loss: MSE
+  lradj: cosine
+
+  data: GEMSDK          # placeholder; overwritten by gemsdk_main per mode
+  root_path: dataset/GEMS-GER_data
+  data_path: dynamic
+  target: GWL
+  date_col: date
+  features: MS
+  freq: W
+  diff: false
+
+  # gems-ger is already weekly-on-Mondays; resample: W is a no-op but keeps the
+  # real-forecast variant happy (it requires a Monday anchor).
+  resample: W
+
+  # The lever: forecasts as known-future covariates in the decoder.
+  forecast_in_mark: true
+  ext_forecast_length: 30    # unused under forecast_in_mark, kept for parity
+  forecast_dir: dataset/denmark_data/ecmwf_forecast  # ECMWF grid (sampled per well lon/lat)
+
+  # How the TFT embeds x_mark = [2 time cols (freq W)] + [evap_pred, precip_pred].
+  # NOT pinned here -- SWEPT per arm, see `arms:` below.
+  #
+  # The library's known-input handling changed (TFTKnownEmbedding), so this is
+  # now a real ablation rather than a formality:
+  #   per_var  each forecast column gets its own DataEmbedding and its own slot
+  #            in the variable selection network, and the extras are embedded
+  #            WITHOUT the datetime mark (DataEmbedding(x, None)) -- the time
+  #            signal reaches the model only via the dedicated time variables.
+  #            known_len = time_len + 2. Per-variable importance stays readable.
+  #   fused    the WHOLE mark collapses into ONE known variable through a single
+  #            DataEmbedding that DOES see the time mark. known_len = 1. Compact,
+  #            but variable importance for the forecast columns is gone.
+  # Same data, different inductive bias. Runs trained before this change are not
+  # comparable to these -- that is why poster/results and logs/poster were cleared.
+  #
+  # NOTE: known_len_extra is NOT set here on purpose - dataset.py derives it
+  # from forecast_in_mark (=2) and overwrites any yaml value. 'fused' requires
+  # known_len_extra > 0, i.e. forecast_in_mark: true.
+
+  # GER dynamic feature set, canonical (post-rename) names. Listed explicitly
+  # to EXCLUDE GWL_flag (a quality flag, not a covariate); without this the
+  # dataset would keep every CSV column and feed the flag to the model.
+  dynamic_cols_ger:
+    - GWL
+    - pr
+    - tas
+    - tasmax
+    - tasmin
+    - hurs
+    - evap_pot
+    - evap_act
+    - soil_moist
+    - soil_temp
+    - sro
+    - ssro
+    - sdwe
+    - sm
+    - sf
+
+  # Floor on per-well length in WEEKS (~2 yr); the seq+pred window filter drops
+  # the rest. Keeps well-observed wells for stable per-well scalers.
+  min_length: 100
+
+  # Held-out "new" wells, sampled from the GER static file (gemsdk_main picks
+  # the source from dataset_mode). Same fraction+seed as the DK run.
+  holdout_fraction: 0.1
+  holdout_seed: 42
+  # Honest new-well simulation in WEEKS (~31 wk = first ~7 months). Leave
+  # commented for the optimistic full-history variant; enable for the honest one.
+  #holdout_history_days: 31
+
+  train_ratio: 0.7
+  val_ratio: 0.2
+
+  decomp_type: series_decomp
+  checkpoints: ./checkpoints/
+
+  des: Exp
+  task_name: long_term_forecast
+
+  # Model hyperparams identical to the DK transfer config so the only thing
+  # that differs between the two experiments is the data (and weekly vs daily).
+  expand: 2
+  d_conv: 4
+  top_k: 5
+  num_kernels: 6
+  d_model: 64
+  n_heads: 8
+  e_layers: 2
+  d_layers: 1
+  d_ff: 256
+  moving_avg: 13        # ~quarter-year at weekly resolution
+  factor: 3
+  distil: true
+  dropout: 0.1
+  embed: timeF
+  activation: gelu
+  channel_independence: 1
+  decomp_method: moving_avg
+  use_norm: 1
+  down_sampling_layers: 0
+  down_sampling_window: 1
+  down_sampling_method: avg
+  seg_len: 16
+  p_hidden_dims:
+    - 128
+    - 128
+  p_hidden_layers: 2
+  augmentation_ratio: 0
+
+# Encoder-length sweep (weeks). dataset_mode=ger trains shift-mode (hindcast
+# with perfect-foresight weather); the callback additionally evaluates the
+# real-ECMWF-forecast counterpart (ger_forecast) and logs realfc_test_* metrics.
+combinations:
+  - seq_len:
+      - 31
+    pred_len:
+      - 30
+    dataset_mode:
+      - ger
+
+    # One arm per loss x known_embed, matching ger_transfer's four so the
+    # comparison is arm-for-arm. The static variant is repeated in every entry
+    # rather than living in its own group because a second group would also
+    # have to set log_dir, and parse_yaml_combinations unpacks groups with
+    # result.update() in key order -- the later one silently wins.
+    #
+    # The variant is named in the DIRECTORY, not left to a version number: the
+    # dtm20 config put its two variants in one shared directory as version_0
+    # and version_1, and afterwards nothing in the run id says which is which
+    # (version_1 is the ablated one, which reads backwards).
+    arms:
+      - loss: MSE
+        known_embed: per_var
+        log_dir: logs/poster/ger_ablation_statics/all_ger_mse_per_var
+        extra_static_cols:
+          - EU_MOHP_DSD_1
+          - EU_MOHP_DSD_2
+          - EU_MOHP_DSD_3
+          - EU_MOHP_LP_1
+          - EU_MOHP_LP_2
+          - EU_MOHP_LP_3
+          - DTM20_FA
+          - DTM20_FD
+          - DTM20_GC
+          - DTM20_MRI
+          - DTM20_PLC
+          - DTM20_PRC
+          - DTM20_TPI
+          - BUEK1000_RSA
+          - GMK1000_GU
+          - HUEK250_K
+          - HYRAUM_HD
+          - MUNDIALIS_LU
+          - SWR_PR
+          - Depth
+          - LoFilter
+          - ScrLength
+          - UpFilter
+        extra_static_cat_cols:
+          - AquiferMed
+          - HUEK250_HU
+          - HUMUS1000_OC
+          - PreState
+      - loss: MSE
+        known_embed: fused
+        log_dir: logs/poster/ger_ablation_statics/all_ger_mse_fused
+        extra_static_cols:
+          - EU_MOHP_DSD_1
+          - EU_MOHP_DSD_2
+          - EU_MOHP_DSD_3
+          - EU_MOHP_LP_1
+          - EU_MOHP_LP_2
+          - EU_MOHP_LP_3
+          - DTM20_FA
+          - DTM20_FD
+          - DTM20_GC
+          - DTM20_MRI
+          - DTM20_PLC
+          - DTM20_PRC
+          - DTM20_TPI
+          - BUEK1000_RSA
+          - GMK1000_GU
+          - HUEK250_K
+          - HYRAUM_HD
+          - MUNDIALIS_LU
+          - SWR_PR
+          - Depth
+          - LoFilter
+          - ScrLength
+          - UpFilter
+        extra_static_cat_cols:
+          - AquiferMed
+          - HUEK250_HU
+          - HUMUS1000_OC
+          - PreState
+      - loss: pinball
+        quantiles: [0.1, 0.5, 0.9]
+        known_embed: per_var
+        log_dir: logs/poster/ger_ablation_statics/all_ger_pinball_per_var
+        extra_static_cols:
+          - EU_MOHP_DSD_1
+          - EU_MOHP_DSD_2
+          - EU_MOHP_DSD_3
+          - EU_MOHP_LP_1
+          - EU_MOHP_LP_2
+          - EU_MOHP_LP_3
+          - DTM20_FA
+          - DTM20_FD
+          - DTM20_GC
+          - DTM20_MRI
+          - DTM20_PLC
+          - DTM20_PRC
+          - DTM20_TPI
+          - BUEK1000_RSA
+          - GMK1000_GU
+          - HUEK250_K
+          - HYRAUM_HD
+          - MUNDIALIS_LU
+          - SWR_PR
+          - Depth
+          - LoFilter
+          - ScrLength
+          - UpFilter
+        extra_static_cat_cols:
+          - AquiferMed
+          - HUEK250_HU
+          - HUMUS1000_OC
+          - PreState
+      - loss: pinball
+        quantiles: [0.1, 0.5, 0.9]
+        known_embed: fused
+        log_dir: logs/poster/ger_ablation_statics/all_ger_pinball_fused
+        extra_static_cols:
+          - EU_MOHP_DSD_1
+          - EU_MOHP_DSD_2
+          - EU_MOHP_DSD_3
+          - EU_MOHP_LP_1
+          - EU_MOHP_LP_2
+          - EU_MOHP_LP_3
+          - DTM20_FA
+          - DTM20_FD
+          - DTM20_GC
+          - DTM20_MRI
+          - DTM20_PLC
+          - DTM20_PRC
+          - DTM20_TPI
+          - BUEK1000_RSA
+          - GMK1000_GU
+          - HUEK250_K
+          - HYRAUM_HD
+          - MUNDIALIS_LU
+          - SWR_PR
+          - Depth
+          - LoFilter
+          - ScrLength
+          - UpFilter
+        extra_static_cat_cols:
+          - AquiferMed
+          - HUEK250_HU
+          - HUMUS1000_OC
+          - PreState

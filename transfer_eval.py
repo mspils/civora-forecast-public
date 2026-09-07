@@ -43,15 +43,18 @@ but is intentionally NOT wired into a one-shot CLI here yet - see
 from __future__ import annotations
 
 import argparse
+import warnings
 from pathlib import Path
 
 import forecastlib.utils.metrics as mt
 import numpy as np
 import pandas as pd
+import torch
 from forecastlib.data_provider.data_module import CustomDataModule
 from forecastlib.utils.tools import load_model_settings
 
 from dataset import (
+    _DK_KW,
     _GER_KW,
     _HUS_KW,
     HUS_DYNAMIC_CANONICAL,
@@ -65,17 +68,44 @@ from dataset import (
 )
 from lightning_module import LightningModule_GEMS, predict_per_member
 
-DEFAULT_METRICS = ["mae", "rmse", "r2", "nse", "bias"]
+# KGE alongside NSE on purpose: NSE penalises variance and bias through one
+# squared term, so a model that damps the amplitude and one that is biased score
+# alike. KGE splits the same information into correlation, variance ratio and
+# bias ratio, and on these forecasts it reads far less pessimistically at long
+# leads (0.33 vs -0.08 at 30 weeks) precisely because the decomposition shows
+# the timing is still right while the amplitude has collapsed toward climatology.
+# Report both; a KGE-only or NSE-only story is a choice about which failure mode
+# to hide.
+DEFAULT_METRICS = ["mae", "rmse", "r2", "nse", "kge", "bias"]
 
 
 # ---------------------------------------------------------------------------
 # Loading + dataset construction
 # ---------------------------------------------------------------------------
+def resolve_device(device=None):
+    """Turn ``None`` into a device that actually exists on THIS machine.
+
+    Checkpoints remember the CUDA index they were written on. A run trained
+    with ``--gpu 2`` on a 4-GPU host fails to load on a 2-GPU host with
+    "Attempting to deserialize object on CUDA device 2 but
+    torch.cuda.device_count() is 2" -- every downstream call passes ``device``
+    straight through as ``map_location``, so ``None`` means "trust the pickle"
+    and the pickle is wrong.
+
+    Resolving to cuda:0 (or CPU) makes the default portable. An explicit
+    ``device`` is always honoured, so running two evaluations on separate GPUs
+    still works via ``--device cuda:1``.
+    """
+    if device is not None:
+        return device
+    return "cuda:0" if torch.cuda.is_available() else "cpu"
+
+
 def load_run(run_dir, device=None):
     """Restore a trained ``LightningModule_GEMS`` from a run directory (the
     folder holding ``checkpoints/`` and the saved settings). ``from_disk``
     repairs ``args.timeenc`` (not saved in the checkpoint - see its docstring)."""
-    return LightningModule_GEMS.from_disk(Path(run_dir), device=device)
+    return LightningModule_GEMS.from_disk(Path(run_dir), device=resolve_device(device))
 
 
 def resolve_holdout_wells(args):
@@ -138,25 +168,26 @@ def build_forecast_set(run_dir, flag="test", full_series=False, device=None, for
 
     ``device`` (e.g. "cpu", "cuda:1") overrides the device pickled in the
     checkpoint; pass the same value to ``load_run`` so the model and the data
-    agree.
+    agree. (This used to route through ``CustomDataModule.from_disk``, which
+    takes no such argument - that call raised TypeError for every non
+    full_series build.)
     """
+    device = resolve_device(device)
     run_dir = Path(run_dir)
     if forecast_cls is None:
         forecast_cls = forecast_class_for(run_dir, device=device)
-    if not full_series:
-        # Canonical path: from_disk handles device + dataset_class for us.
-        dm = CustomDataModule.from_disk(
-            run_dir, device=device, dataset_class=forecast_cls)
-    else:
-        # from_disk has no hook for the extra eval_full_series flag, so mirror
-        # its load_model_settings + load_from_checkpoint path and set the
-        # attribute on args before setup() builds the datasets.
-        dm_args = load_model_settings(run_dir, device)
-        dm_args.data = forecast_cls
+    # Mirror what CustomDataModule.from_disk does instead of calling it. Its
+    # signature is (model_dir, root_path, data_path, dataset_class) - there is
+    # no `device` parameter and no map_location, so it can honour neither a
+    # device override nor the extra eval_full_series flag. Doing it here gives
+    # one path for both cases and makes --device actually take effect.
+    dm_args = load_model_settings(run_dir, device)
+    dm_args.data = forecast_cls
+    if full_series:
         dm_args.eval_full_series = True
-        checkpoint_path = next((run_dir / "checkpoints").iterdir())
-        dm = CustomDataModule.load_from_checkpoint(
-            checkpoint_path, map_location=device, args=dm_args)
+    checkpoint_path = next((run_dir / "checkpoints").iterdir())
+    dm = CustomDataModule.load_from_checkpoint(
+        checkpoint_path, map_location=device, args=dm_args)
     return {"train": dm.train_set, "val": dm.val_set, "test": dm.test_set}[flag]
 
 
@@ -240,6 +271,7 @@ def build_husum_eval_set(run_dir, device=None, full_series=False,
     Mirrors the ``full_series`` construction path of :func:`build_forecast_set`
     (load settings, override args, restore via ``load_from_checkpoint``).
     """
+    device = resolve_device(device)
     run_dir = Path(run_dir)
     dm_args = load_model_settings(run_dir, device)
 
@@ -279,6 +311,174 @@ def build_husum_eval_set(run_dir, device=None, full_series=False,
 
 
 # ---------------------------------------------------------------------------
+# GER -> DK: the Danish test set for the 3-way GER / GER+DK / DK comparison
+# ---------------------------------------------------------------------------
+def dk_wells(dk_root="dataset/denmark_data", dk_data="dynamic"):
+    """All DK ts_ids that have a dynamic CSV (DK_<id>)."""
+    return sorted(p.stem for p in (Path(dk_root) / dk_data).glob("DK_*.csv"))
+
+
+def _dk_static_by_ts_id(dk_root):
+    """DK static table re-indexed by prefixed ts_id, so it joins against the
+    DK_<id> names the datasets and holdout lists use."""
+    df = pd.read_csv(Path(dk_root) / _DK_KW["static_filename"], index_col=0)
+    ids = df[_DK_KW["static_id_col"]].astype(str).radd(_DK_KW["id_prefix"])
+    return df.set_index(ids)
+
+
+def dk_clc_compatible(dk_root="dataset/denmark_data",
+                      ger_root="dataset/GEMS-GER_data"):
+    """DK ts_ids whose categorical statics only use values GER also has.
+
+    Denmark's CORINE land cover carries classes that never occur around the
+    German wells (27/30/36/37/39/44/9 - coastal, wetland and water types). A
+    GER-trained model's LabelEncoders were fit on GER alone; pooling those wells
+    into its eval set would mint new integers and shift the mapping of every
+    class behind them, silently corrupting the static inputs of a model that
+    cannot be retrained. This is the same failure `_check_husum_compat` raises
+    on - Husum only escapes it because husum_harmonize.py enforces subsets.
+
+    Restricting is far cheaper than dropping the columns: ~96% of DK wells are
+    unaffected, and of the wells `sample_holdout` picks (the actual eval
+    targets) only 2 of 47 are lost. Dropping CLC instead would force a retrain
+    of all three arms.
+    """
+    ger = pd.read_csv(Path(ger_root) / _GER_KW["static_filename"], index_col=0)
+    dk = _dk_static_by_ts_id(dk_root)
+    ok = pd.Series(True, index=dk.index)
+    for col in Dataset_GEMS.CATEGORICAL_COLS:
+        if col in dk.columns and col in ger.columns:
+            ok &= dk[col].astype(str).isin(set(ger[col].astype(str)))
+    return sorted(dk.index[ok])
+
+
+def dk_eval_targets(dm_args, dk_root="dataset/denmark_data", dk_data="dynamic",
+                    ger_root="dataset/GEMS-GER_data"):
+    """The DK wells all three arms must be scored on.
+
+    ``sample_holdout`` draws the SAME Danish wells in ``dk`` and ``combined``
+    mode (same static file, fraction and seed), so the GER+DK and DK-only runs
+    already hold these out by construction and the GER-only run has never seen
+    any of them. Intersecting with :func:`dk_clc_compatible` keeps the three
+    arms on one identical, encoder-safe well set.
+    """
+    frac = getattr(dm_args, "holdout_fraction", 0.1) or 0.1
+    seed = getattr(dm_args, "holdout_seed", 42)
+    sampled = random_holdout_wells(
+        _DK_KW["static_filename"], fraction=frac, seed=seed,
+        static_id_col=_DK_KW["static_id_col"], id_prefix=_DK_KW["id_prefix"],
+        root_path=dk_root, data_path=dk_data,
+    )
+    return sorted(set(sampled) & set(dk_clc_compatible(dk_root, ger_root)))
+
+
+def _check_dk_compat(dm_args):
+    """Dynamic-column half of the GER -> DK compatibility check.
+
+    The categorical half is handled by restricting the source to
+    :func:`dk_clc_compatible` rather than by raising, because unlike Husum the
+    Danish statics genuinely do carry unseen classes and failing would make the
+    comparison impossible rather than safe.
+
+    ``HUS_DYNAMIC_CANONICAL`` is exactly the DK vocabulary (Husum was
+    harmonized into the DK/ERA5 schema), so it is the right set to check
+    against here despite the name.
+    """
+    ger_cols = (getattr(dm_args, "dynamic_cols_ger", None)
+                or getattr(dm_args, "dynamic_cols", None))
+    if not ger_cols:
+        raise ValueError(
+            "The run has no dynamic_cols_ger / dynamic_cols in its saved args, "
+            "so it was trained on ALL GER csv columns (incl. GWL_flag), which "
+            "the DK source cannot supply. Retrain with an explicit "
+            "dynamic_cols_ger."
+        )
+    missing = [c for c in ger_cols if c not in HUS_DYNAMIC_CANONICAL]
+    if missing:
+        raise ValueError(
+            f"Model was trained with dynamic cols {missing} that the DK source "
+            f"cannot supply (available: {sorted(HUS_DYNAMIC_CANONICAL)}). "
+            "Retrain the GER model without them (yaml dynamic_cols_ger)."
+        )
+    return list(ger_cols)
+
+
+def build_dk_eval_set(run_dir, device=None, full_series=False,
+                      dk_root="dataset/denmark_data", dk_data="dynamic"):
+    """Danish forecast test set for zero-shot GER -> DK, or the run's own set.
+
+    Two paths, chosen from the run's saved ``args.data``:
+
+    * **GER-only run** - genuinely cross-source. The DK source is appended, the
+      joint class becomes ``_Dataset_GEMS_DK_GER_Forecast``, and every DK well
+      is added to ``holdout_wells`` so the train pass only fits their per-well
+      scalers (the honest newly-instrumented-sensor semantics, exactly as in
+      :func:`build_husum_eval_set`). The well list is pinned to all GER wells
+      plus the CLC-compatible DK wells: ``args.wells`` is a global filter, so
+      passing the union is how a per-source restriction is expressed.
+
+    * **A run that already trained on DK** (``combined`` or ``dk`` mode) -
+      nothing to rebuild, and rebuilding would be wrong: its encoders and static
+      scaler were fit on a particular source union during training, and a
+      reconstructed set would refit them on a different one. Its own forecast
+      test set already holds out the sampled DK wells, so this falls through to
+      :func:`build_forecast_set`.
+
+    Score the result on :func:`dk_eval_targets` in both cases - that is what
+    puts the three arms on identical wells, windows and issuance origins.
+    """
+    device = resolve_device(device)
+    run_dir = Path(run_dir)
+    dm_args = load_model_settings(run_dir, device)
+    name = str(getattr(dm_args, "data", ""))
+
+    if "DK" in name:
+        print(f"[transfer_eval] {name} already includes the DK source; using "
+              "the run's own forecast test set (its sampled DK wells are "
+              "already held out).")
+        return build_forecast_set(run_dir, flag="test",
+                                  full_series=full_series, device=device)
+
+    if "GER" not in name:
+        raise ValueError(
+            f"--dk expects a GER-trained or DK-containing run, got data={name!r}."
+        )
+
+    ger_root = getattr(dm_args, "root_path", "dataset/GEMS-GER_data")
+    dm_args.dynamic_cols_dk = _check_dk_compat(dm_args)
+    dm_args.gems_ger_root = ger_root
+    dm_args.gems_ger_data = getattr(dm_args, "data_path", "dynamic")
+    dm_args.gems_dk_root = str(dk_root)
+    dm_args.gems_dk_data = dk_data
+    dm_args.data = _Dataset_GEMS_DK_GER_Forecast
+
+    compatible = dk_clc_compatible(dk_root, ger_root)
+    all_dk = dk_wells(dk_root, dk_data)
+    dropped = sorted(set(all_dk) - set(compatible))
+    if dropped:
+        print(f"[transfer_eval] GER -> DK: {len(dropped)}/{len(all_dk)} DK wells "
+              f"excluded for categorical statics unseen in GER (e.g. "
+              f"{dropped[:3]}); see dk_clc_compatible().")
+
+    ger_ids = sorted(
+        p.stem for p in (Path(ger_root) / dm_args.gems_ger_data).glob("MW_*.csv")
+    )
+    # args.wells is applied to every source, so the union IS the per-source
+    # restriction: all of GER (encoders must match training) + the safe DK wells.
+    dm_args.wells = ger_ids + [w for w in compatible if w in set(all_dk)]
+
+    held = set(getattr(dm_args, "holdout_wells", None) or [])
+    dm_args.holdout_wells = sorted(held | (set(dm_args.wells) & set(all_dk)))
+    if full_series:
+        dm_args.eval_full_series = True
+
+    checkpoint_path = next((run_dir / "checkpoints").iterdir())
+    dm = CustomDataModule.load_from_checkpoint(
+        checkpoint_path, map_location=device, args=dm_args)
+    return dm.test_set
+
+
+# ---------------------------------------------------------------------------
 # Aggregation + scoring (pure; unit-tested without a checkpoint)
 # ---------------------------------------------------------------------------
 def ensemble_to_series(df: pd.DataFrame) -> pd.DataFrame:
@@ -294,11 +494,38 @@ def ensemble_to_series(df: pd.DataFrame) -> pd.DataFrame:
     tables it gives the share of forecasts the ensemble envelope contains."""
     g = df.groupby(level=["ts_id", "forecast_origin", "forecast_step"])
     out = g["pred"].median().to_frame("pred_median")
-    out["pred_q10"] = g["pred"].quantile(0.10)
-    out["pred_q90"] = g["pred"].quantile(0.90)
+    # A ladder, not just the 80% band: one nominal level gives a reliability
+    # POINT, several give the curve Phase 4 wants. Cheap - four more columns on
+    # a frame that already exists - but only present in series files written
+    # after 2026-09-01, so poster/uncertainty.py degrades to whatever it finds.
+    for q in (0.05, 0.10, 0.25, 0.75, 0.90, 0.95):
+        out[f"pred_q{int(q * 100):02d}"] = g["pred"].quantile(q)
+    out["pred_mean"] = g["pred"].mean()
     out["pred_min"] = g["pred"].min()
     out["pred_max"] = g["pred"].max()
     out["true"] = g["true"].first()
+    # Model quantiles (pinball head), carried through only where they are
+    # unambiguous. Under perfect foresight the members are deduplicated, so
+    # there is exactly one sample per (well, origin, step) and the groupby is
+    # an identity -- that is the case this is for, and it is the only interval
+    # that survives perfect_view() at all.
+    #
+    # With a real ensemble there are 51 different quantile sets, and averaging
+    # them is NOT the quantile of the mixture: it silently drops the
+    # between-member spread, i.e. exactly the weather uncertainty the ensemble
+    # exists to express. Combining the two properly means pooling the member
+    # mixture, not averaging its quantiles, so this does not pretend to.
+    q_cols = [c for c in df.columns if c.startswith("model_q")]
+    if q_cols:
+        n_members = df.index.get_level_values("member").nunique()
+        if n_members > 1:
+            warnings.warn(
+                f"model_q* present with {n_members} distinct members: the mean "
+                "over members is not the mixture quantile and understates the "
+                "spread. Emit them from a perfect-foresight pass instead.",
+                stacklevel=2)
+        for c in q_cols:
+            out[c] = g[c].mean()
     out["in_envelope"] = (
         (out["true"] >= out["pred_min"]) & (out["true"] <= out["pred_max"])
     ).astype(float)
@@ -342,6 +569,13 @@ def per_well_step_metrics(series_df: pd.DataFrame, metric_names=DEFAULT_METRICS)
         cols = {name: np.asarray(fn(true_arr, pred_arr)).reshape(-1) for name, fn in metric_fns.items()}
         # Share of issuances within the ensemble min/max envelope at each lead.
         cols["in_envelope"] = np.nanmean(env_arr, axis=0)
+        # Raw sums so skill_by_step can POOL across wells instead of averaging
+        # per-well ratios. NSE is a ratio, and its denominator is a per-well
+        # quantity, so a plain mean is dominated by whichever well has the
+        # smallest observation variance. Carrying the sums costs two columns
+        # and makes the honest aggregate available.
+        cols["sse"] = np.sum((true_arr - pred_arr) ** 2, axis=0)
+        cols["sst"] = np.sum((true_arr - true_arr.mean(axis=0)) ** 2, axis=0)
         f = pd.DataFrame(cols, index=pd.Index(steps, name="forecast_step"))
         f.insert(0, "ts_id", ts_id)
         f["n_origins"] = len(pred_arr)
@@ -349,13 +583,119 @@ def per_well_step_metrics(series_df: pd.DataFrame, metric_names=DEFAULT_METRICS)
     return pd.concat(frames).sort_index() if frames else pd.DataFrame()
 
 
+def per_member_step_metrics(member_df: pd.DataFrame,
+                            metric_names=DEFAULT_METRICS) -> pd.DataFrame:
+    """Skill of EACH ensemble member on its own, indexed (ts_id, member,
+    forecast_step).
+
+    ``per_well_step_metrics`` scores the ensemble *summary* (its median). This
+    scores the 51 ECMWF members separately, which answers a different question:
+    what would you have got from ONE weather forecast rather than from the
+    ensemble? The spread across members at a given lead is the honest picture of
+    how much the weather forecast, not the groundwater model, drives the error.
+
+    Cheap to keep: 4 Husum wells x 51 members x 30 steps = 6,120 rows (~0.4 MB).
+    It scales with wells, so do not hand it a 321-well holdout set unthinkingly.
+    """
+    metric_fns = mt.get_metric_dict(metric_names)
+    frames = []
+    for (ts_id, member), sub in member_df.groupby(level=["ts_id", "member"]):
+        pred = sub["pred"].unstack("forecast_step")
+        true = sub["true"].unstack("forecast_step").reindex(columns=pred.columns)
+        steps = pred.columns.to_numpy()
+        pred_arr = pred.to_numpy(dtype=float)
+        true_arr = true.to_numpy(dtype=float)
+        valid = ~(np.isnan(pred_arr).any(axis=1) | np.isnan(true_arr).any(axis=1))
+        pred_arr, true_arr = pred_arr[valid], true_arr[valid]
+        if len(pred_arr) == 0:
+            continue
+        cols = {n: np.asarray(fn(true_arr, pred_arr)).reshape(-1)
+                for n, fn in metric_fns.items()}
+        f = pd.DataFrame(cols, index=pd.Index(steps, name="forecast_step"))
+        f.insert(0, "ts_id", ts_id)
+        f.insert(1, "member", member)
+        f["n_origins"] = len(pred_arr)
+        frames.append(f.reset_index().set_index(["ts_id", "member", "forecast_step"]))
+    return pd.concat(frames).sort_index() if frames else pd.DataFrame()
+
+
+def member_variants(member_df: pd.DataFrame) -> dict[str, pd.DataFrame]:
+    """The competing answers to "which weather forecast do you actually use?".
+
+    Each value is shaped like :func:`ensemble_to_series` output (columns
+    ``pred_median`` / ``true`` / ``in_envelope``) so
+    :func:`per_well_step_metrics` scores them unchanged and every variant lands
+    on identical windows and origins:
+
+    ``ens_median``  the ensemble median - what the pipeline reports today.
+    ``ens_mean``    the ensemble mean. Differs from the median under skew, and
+                    MSE-trained models are mean predictors, so this is arguably
+                    the fairer summary for them.
+    ``member_best`` per (well, origin, step) the member closest to the
+                    observation. An ORACLE: it needs the answer to pick, so it
+                    is a ceiling on what perfect member selection could buy,
+                    never an achievable score. Report it as such.
+    ``member_worst``the same with the furthest member - the other end of the
+                    envelope, useful to show how wide the weather uncertainty
+                    really is.
+
+    The "typical single member" is deliberately NOT here: averaging member
+    predictions is just ``ens_mean``, whereas averaging member *metrics* is the
+    quantity you want, and that comes from
+    ``per_member_step_metrics(...).groupby(level=["ts_id","forecast_step"]).mean()``.
+    """
+    g = member_df.groupby(level=["ts_id", "forecast_origin", "forecast_step"])
+    true = g["true"].first()
+    lo, hi = g["pred"].min(), g["pred"].max()
+    in_env = ((true >= lo) & (true <= hi)).astype(float)
+
+    err = (member_df["pred"] - member_df["true"]).abs()
+    keyed = err.groupby(level=["ts_id", "forecast_origin", "forecast_step"])
+    best = member_df.loc[keyed.idxmin(), "pred"].droplevel("member")
+    worst = member_df.loc[keyed.idxmax(), "pred"].droplevel("member")
+
+    def frame(pred):
+        return pd.DataFrame({"pred_median": pred, "true": true, "in_envelope": in_env})
+
+    return {
+        "ens_median": frame(g["pred"].median()),
+        "ens_mean": frame(g["pred"].mean()),
+        "member_best": frame(best),
+        "member_worst": frame(worst),
+    }
+
+
 def skill_by_step(step_metrics: pd.DataFrame, metric_names=DEFAULT_METRICS) -> pd.DataFrame:
-    """Pool the per-well, per-step metrics into a lead-time skill curve: mean of
-    each metric (and the ensemble envelope coverage) over wells, indexed by
-    forecast_step. This is the headline - forecast quality as a function of
-    horizon, across the held-out wells."""
+    """Pool the per-well, per-step metrics into a lead-time skill curve, indexed
+    by forecast_step. This is the headline - forecast quality as a function of
+    horizon, across the held-out wells.
+
+    Two aggregations, and the difference between them matters:
+
+    * ``<metric>`` - the plain MEAN over wells, kept as the historical default
+      so older curve files stay comparable.
+    * ``nse_pooled`` / ``rmse_pooled`` - computed from the summed SSE/SST over
+      all wells, i.e. one ratio from pooled sums rather than a mean of per-well
+      ratios.
+
+    Prefer the pooled figures for NSE and RMSE. NSE's denominator is a per-well
+    observation variance, so a mean of per-well NSEs lets the well with the
+    flattest record dominate: on the 4 Husum wells at lead 30 the mean reads
+    0.274 while the pooled value is 0.214 and the median 0.401 - a spread wide
+    enough to change what a poster claims. RMSE has the same problem in
+    miniature (a mean of RMSEs is not the RMSE of the pool).
+
+    The pooled columns appear only when ``per_well_step_metrics`` supplied the
+    ``sse``/``sst`` sums, so curve files written before they existed still load.
+    """
     cols = [m for m in (*metric_names, "in_envelope") if m in step_metrics.columns]
-    return step_metrics.groupby(level="forecast_step")[cols].mean()
+    out = step_metrics.groupby(level="forecast_step")[cols].mean()
+    if {"sse", "sst", "n_origins"}.issubset(step_metrics.columns):
+        g = step_metrics.groupby(level="forecast_step")
+        sse, sst, n = g["sse"].sum(), g["sst"].sum(), g["n_origins"].sum()
+        out["nse_pooled"] = 1 - sse / sst
+        out["rmse_pooled"] = np.sqrt(sse / n)
+    return out
 
 
 def per_well_aggregate_metrics(series_df: pd.DataFrame, metric_names=DEFAULT_METRICS) -> pd.DataFrame:
@@ -390,14 +730,15 @@ def per_well_aggregate_metrics(series_df: pd.DataFrame, metric_names=DEFAULT_MET
 # Zero-shot evaluation
 # ---------------------------------------------------------------------------
 def zero_shot_eval(model, test_ds, wells=None, metric_names=DEFAULT_METRICS,
-                   batch_size=None, num_workers=0):
+                   batch_size=None, num_workers=0, model_quantiles=False):
     """Run the pretrained model on the held-out (or requested) wells with no
     per-well training. Returns ``(per_member_df, series_df, step_metrics_df,
     agg_metrics_df)``: ``step_metrics_df`` is indexed by (ts_id, forecast_step);
     ``agg_metrics_df`` is one pooled row per ts_id."""
     target_wells = list(wells) if wells else resolve_holdout_wells(model.args)
     df = predict_per_member(model, test_ds, batch_size=batch_size,
-                            num_workers=num_workers, wells=target_wells)
+                            num_workers=num_workers, wells=target_wells,
+                            model_quantiles=model_quantiles)
     series = ensemble_to_series(df)
     step_metrics = per_well_step_metrics(series, metric_names)
     agg_metrics = per_well_aggregate_metrics(series, metric_names)
@@ -504,6 +845,52 @@ def main():
     p.add_argument("--husum-root", default="dataset/groundwater/husum",
                    help="Root of the harmonized Husum source (default: "
                         "dataset/groundwater/husum).")
+    p.add_argument("--dk", action="store_true",
+                   help="Evaluate on the Danish holdout wells, for the 3-way "
+                        "GER / GER+DK / DK comparison. A GER-trained run is "
+                        "scored zero-shot (the DK source is appended, every DK "
+                        "well held out, wells with statics unseen in GER "
+                        "excluded); a run that already trained on DK uses its "
+                        "own test set. Target wells default to the ones "
+                        "sample_holdout draws, which are identical across dk "
+                        "and combined mode.")
+    p.add_argument("--dk-root", default="dataset/denmark_data",
+                   help="Root of the DK source (default: dataset/denmark_data).")
+    p.add_argument("--ger", action="store_true",
+                   help="Evaluate on the run's held-out GERMAN wells (MW_*), "
+                        "the in-domain counterpart to --husum / --dk. Requires "
+                        "a run whose data includes the GER source. This is what "
+                        "the no-flag default already does for a GER-only run, "
+                        "but naming it buys two things: the run is CHECKED for a "
+                        "GER source instead of silently scoring whatever it "
+                        "trained on, and on a combined run the target list is "
+                        "narrowed to the GER wells -- the no-flag default there "
+                        "pools the 321 GER and 47 DK holdouts into one "
+                        "unlabelled number.")
+    p.add_argument("--perfect", action="store_true",
+                   help="Score the PERFECT-FORESIGHT twin instead of the real "
+                        "ECMWF ensemble: same wells, same issuance-anchored "
+                        "windows, but the forecast columns keep their measured "
+                        "values (Dataset_GEMS_Forecast.perfect_view()). This is "
+                        "the skill ceiling, and the only TFT number that may be "
+                        "compared against the pastas perfectfc baselines -- the "
+                        "default output is a REAL-forecast score and comparing "
+                        "the two measures weather-forecast error, not models.")
+    p.add_argument("--model-quantiles", action="store_true",
+                   help="Also emit the model's OWN predictive interval "
+                        "(model_q10/q50/q90) from a pinball head, alongside the "
+                        "ensemble quantiles. Independent of the weather "
+                        "ensemble, and the only interval that survives "
+                        "--perfect, where members are deduplicated and the "
+                        "ensemble spread is zero. Silently ignored for point "
+                        "models.")
+    p.add_argument("--members-out", type=Path, default=None,
+                   help="Optional CSV of per-(well, member, step) skill: how "
+                        "good ONE ECMWF member is, rather than the ensemble.")
+    p.add_argument("--variants-out", type=Path, default=None,
+                   help="Optional CSV comparing ens_median / ens_mean / "
+                        "member_best (oracle) / member_worst on identical "
+                        "windows, indexed (variant, ts_id, forecast_step).")
     p.add_argument("--out", type=Path, default=None,
                    help="Optional CSV for the per-(well, forecast_step) metrics.")
     p.add_argument("--curve-out", type=Path, default=None,
@@ -520,6 +907,11 @@ def main():
           f"seq_len={model.args.seq_len} pred_len={model.args.pred_len} "
           f"data={model.args.data}")
 
+    picked = [f"--{n}" for n in ("husum", "dk", "ger") if getattr(args, n)]
+    if len(picked) > 1:
+        p.error(f"{', '.join(picked)} are mutually exclusive: pick one target "
+                "source.")
+
     if args.husum:
         ds = build_husum_eval_set(args.run_dir, device=args.device,
                                   full_series=args.full_series,
@@ -528,6 +920,32 @@ def main():
         with_windows = [w for w in target_wells if w in ds.mw_list]
         print(f"[transfer_eval] GER -> Husum zero-shot: {len(with_windows)}/"
               f"{len(target_wells)} Husum wells have forecast windows in the test set.")
+    elif args.dk:
+        ds = build_dk_eval_set(args.run_dir, device=args.device,
+                               full_series=args.full_series, dk_root=args.dk_root)
+        target_wells = args.wells or dk_eval_targets(ds.args, dk_root=args.dk_root)
+        with_windows = [w for w in target_wells if w in ds.mw_list]
+        print(f"[transfer_eval] DK evaluation: {len(with_windows)}/"
+              f"{len(target_wells)} target DK wells have forecast windows in the "
+              f"test set. Score every arm on this same list.")
+    elif args.ger:
+        if "GER" not in str(model.args.data):
+            p.error(f"--ger needs a run whose data includes the GER source, but "
+                    f"{args.run_dir} trained on {model.args.data}. Use --dk or "
+                    "--husum, or drop the flag to score its own test set.")
+        ds = build_forecast_set(args.run_dir, flag="test",
+                                full_series=args.full_series, device=args.device)
+        held = resolve_holdout_wells(ds.args)
+        # Narrow to MW_* explicitly. On a combined run `held` also carries the 47
+        # DK holdouts, and pooling them into a "GER" number would misreport a
+        # cross-source average as in-domain skill.
+        target_wells = args.wells or [w for w in held if w.startswith("MW_")]
+        with_windows = [w for w in target_wells if w in ds.mw_list]
+        skipped = len(held) - len(target_wells) if not args.wells else 0
+        print(f"[transfer_eval] GER in-domain: {len(with_windows)}/"
+              f"{len(target_wells)} held-out GER wells have forecast windows in "
+              f"the test set"
+              + (f" ({skipped} non-GER holdouts excluded)." if skipped else "."))
     else:
         ds = build_forecast_set(args.run_dir, flag="test",
                                 full_series=args.full_series, device=args.device)
@@ -536,9 +954,17 @@ def main():
         print(f"[transfer_eval] {len(held)} holdout wells; "
               f"{len(ds.mw_list)} wells have forecast windows in the test set.")
 
+    if args.perfect:
+        if not hasattr(ds, "perfect_view"):
+            p.error(f"--perfect needs a Dataset_GEMS_Forecast, got {type(ds).__name__}")
+        ds = ds.perfect_view()
+        print("[transfer_eval] PERFECT-FORESIGHT view: same windows and origins, "
+              "measured weather instead of ECMWF members (members deduplicated).")
+
     _df, series, step_metrics, agg_metrics = zero_shot_eval(
         model, ds, wells=target_wells, metric_names=args.metrics,
         batch_size=args.batch_size, num_workers=args.num_workers,
+        model_quantiles=args.model_quantiles and getattr(model, "quantiles", None) is not None,
     )
     curve = skill_by_step(step_metrics, args.metrics)
     n_wells = step_metrics.index.get_level_values("ts_id").nunique()
@@ -566,6 +992,18 @@ def main():
     if args.series_out:
         series.to_csv(args.series_out)
         print(f"wrote continuous series -> {args.series_out}")
+    if args.members_out:
+        per_member_step_metrics(_df, args.metrics).to_csv(args.members_out)
+        print(f"wrote per-member skill -> {args.members_out}")
+    if args.variants_out:
+        parts = []
+        for name, frame in member_variants(_df).items():
+            m = per_well_step_metrics(frame, args.metrics)
+            m.insert(0, "variant", name)
+            parts.append(m)
+        pd.concat(parts).set_index("variant", append=True).reorder_levels(
+            ["variant", "ts_id", "forecast_step"]).sort_index().to_csv(args.variants_out)
+        print(f"wrote forecast-variant comparison -> {args.variants_out}")
 
 
 if __name__ == "__main__":

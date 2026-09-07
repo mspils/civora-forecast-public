@@ -90,7 +90,8 @@ class GemsGerCallback(Callback):
                 (realfc_test always gets it.)
         """
         super().__init__()
-        default_metrics = ["mae", "rmse","nse","wape"]
+        # kge: see transfer_eval.DEFAULT_METRICS for why it travels with nse.
+        default_metrics = ["mae", "rmse", "nse", "kge", "wape"]
         chosen_metrics = chosen_metrics or default_metrics
         self.chosen_metrics = mt.get_metric_dict(chosen_metrics)
         self.real_forecast_factory = real_forecast_factory

@@ -1,18 +1,36 @@
 # HUSUM only, WEEKLY, TFT -- local multi-well + single-station runs
 # (poster runs R4 + R5): the abstract's single-station-vs-multi-location
-# contrast. Three arms via the dict-group mechanism:
-#   tft_hus_all4      - all 4 curated Husum wells
+# contrast. Four variants via the dict-group mechanism:
+#   tft_hus_all       - every well the source supplies (11)
+#   tft_hus_orig4     - the 4 wells that survived the OLD curation
 #   tft_hus_beo29_f1  - single station (best-behaved well)
 #   tft_hus_beo06     - single station (hardest well)
 #
-# Static-by-time split matching the pastas protocol (fit < 2022, test 2022+);
-# a ratio split would leave the ~440-week records with test tails shorter
-# than one seq+pred window. No holdout (holdout_fraction 0 - with 4 wells
-# the sampler would otherwise remove a quarter of the training set, or the
-# single-station well itself).
+# ** Updated 2026-08-20: 4 wells -> 11. ** Nine wells had been dropped by hand,
+# seven of them for a "sudden permanent level shift" that turned out to be the
+# single 2024-06-18 logger changeover -- a correctable offset, four of them
+# confirmed against idaflex-forecast's own numbers. See poster/PLAN.md Phase 3f.
+# Only beo05 remains dropped (dead sensor, 588 zeros).
 #
-# Expect tiny training sets (~120 windows per well) - failures/overfitting
-# here are a RESULT (why multi-location training exists), not a bug.
+# tft_hus_orig4 exists to price that recovery: all12 vs orig4 is the same
+# method on the same protocol with only the well set differing, so the gap IS
+# what the recovered wells are worth. Keep it even if it looks redundant --
+# without it the recovery is an act of faith.
+#
+# beo14 is dropped upstream (record starts after train_end); the remaining
+# 11 span 412-439 weeks and clear min_length 100 and the 61-week window.
+#
+# Static-by-time split matching the pastas protocol (fit < 2022, test 2022+);
+# a ratio split would leave even the 439-week records with test tails shorter
+# than one seq+pred window.
+#
+# holdout_fraction stays 0. With 12 wells a 10% holdout would finally be
+# meaningful for the multi-well variants, but the single-station variants
+# restrict `wells` to ONE well and the sampler floors at one -- it would hold
+# out the only training well and the run would have nothing left.
+#
+# Expect tiny training sets - failures/overfitting here are a RESULT (why
+# multi-location training exists), not a bug.
 #
 #   python gemsdk_main.py --yaml configs/gemsdk_tft_hus_local.yaml
 defaults:
@@ -123,9 +141,18 @@ combinations:
     dataset_mode:
       - hus
     variant:
-      - model_id: tft_hus_all4
+      # No `wells:` key -> every HUS_*.csv the source supplies, so the
+      # variant survives wells being added or dropped.
+      - model_id: tft_hus_all
+      # The pre-recovery well set, so all12 - orig4 prices the recovery.
+      - model_id: tft_hus_orig4
+        wells: [HUS_beo06, HUS_beo29_f1, HUS_beo29_f2, HUS_beo29_f3]
+      # Single station, well-behaved: smooth seasonal signal, 439 weeks,
+      # zero daily jumps > 0.2 m.
       - model_id: tft_hus_beo29_f1
         wells: [HUS_beo29_f1]
+      # Single station, hardest: the reactive shallow well -- 113 daily jumps
+      # > 0.2 m and the largest spread (sd 0.60) of the eleven.
       - model_id: tft_hus_beo06
         wells: [HUS_beo06]
 
