@@ -108,6 +108,46 @@ NUMERIC: dict[str, tuple[str, str | None]] = {
 }
 
 
+#: Recorded by Germany, absent in Denmark. Included only when
+#: ``statics.include_ger_only`` is set, i.e. for a Germany-only run.
+#:
+#: Deliberately excluded even then: ``Easting``/``Northing`` (the variables the
+#: spatial cross-validation is built on -- as features they invite memorising
+#: position), ``Proj_ID`` and ``Operator`` (administrative, a proxy for which
+#: agency took the reading rather than for the aquifer), and ``HUEK250_HU``
+#: (239 levels over 383 blocks).
+GER_ONLY_NUMERIC: dict[str, tuple[str, str | None]] = {
+    "ger_depth": ("Depth", "log1p"),                 # borehole depth, m
+    "ger_scr_length": ("ScrLength", "log1p"),        # screen length, m
+    "ger_filter_top": ("UpFilter", None),
+    "ger_filter_bottom": ("LoFilter", None),
+    "ger_huek_k": ("HUEK250_K", None),               # permeability class, ordinal
+    "ger_swr_pr": ("SWR_PR", None),                  # percolation rate
+    "ger_tpi": ("DTM20_TPI", None),                  # topographic position
+    "ger_mohp_dsd1": ("EU_MOHP_DSD_1", "log1p"),     # divide-to-stream distance
+    "ger_mohp_dsd2": ("EU_MOHP_DSD_2", "log1p"),
+    "ger_mohp_dsd3": ("EU_MOHP_DSD_3", "log1p"),
+    "ger_mohp_lp1": ("EU_MOHP_LP_1", None),          # lateral position, 0-10000
+    "ger_mohp_lp2": ("EU_MOHP_LP_2", None),
+    "ger_mohp_lp3": ("EU_MOHP_LP_3", None),
+}
+
+#: Nominal GER-only columns, one-hot over levels that clear a frequency floor.
+GER_ONLY_NOMINAL: tuple[str, ...] = (
+    "AquiferMed",        # 4 levels: porous / fractured / karstic / unknown
+    "MUNDIALIS_LU",      # 27 land-use classes
+    "GMK1000_GU",        # 22 geomorphological units
+    "BUEK1000_RSA",      # 66 soil associations
+    "HUMUS1000_OC",      # 13 organic-carbon bands
+    "DTM20_FD",          # 8 D8 flow directions
+)
+
+#: A nominal level appearing in fewer than this share of wells is folded into
+#: "other". With 383 German blocks, a one-hot column carrying thirty wells is
+#: noise with a name.
+NOMINAL_MIN_SHARE = 0.02
+
+
 def check_allowed(names) -> None:
     """Raise if any requested feature is broken or leaky. The guard has teeth."""
     for n in names:
@@ -176,6 +216,47 @@ def _raw_table() -> pd.DataFrame:
     return out
 
 
+def _add_ger_only(raw_ger: pd.DataFrame, feat: pd.DataFrame, schema: dict) -> None:
+    """Append the columns Germany records and Denmark does not."""
+    for name, (col, transform) in GER_ONLY_NUMERIC.items():
+        if col not in raw_ger.columns:
+            continue
+        v = pd.to_numeric(raw_ger[col], errors="coerce").to_numpy(dtype=float)
+        if transform == "log1p":
+            v = np.log1p(np.clip(v, 0, None))
+        median = float(np.nanmedian(v)) if np.isfinite(v).any() else 0.0
+        feat[f"f_{name}"] = np.where(np.isfinite(v), v, median)
+        # These are genuinely missing for many German wells too -- Depth is 29%
+        # NaN, the filter depths 55% -- so the indicator carries real signal
+        # about what kind of well it is, not just about the file.
+        if not np.isfinite(v).all():
+            feat[f"f_{name}_missing"] = (~np.isfinite(v)).astype(float)
+        schema["ger_only_numeric"][name] = {
+            "column": col, "transform": transform, "impute_median": median,
+            "missing_share": float((~np.isfinite(v)).mean()),
+        }
+
+    for col in GER_ONLY_NOMINAL:
+        if col not in raw_ger.columns:
+            continue
+        vals = raw_ger[col].astype("string")
+        share = vals.value_counts(normalize=True, dropna=True)
+        keep = [lv for lv, f in share.items() if f >= NOMINAL_MIN_SHARE]
+        for lv in keep:
+            feat[f"f_{col.lower()}_{_slug(lv)}"] = (vals == lv).astype(float)
+        feat[f"f_{col.lower()}_other"] = (~vals.isin(keep)).astype(float)
+        schema["ger_only_nominal"][col] = {
+            "levels_kept": [str(k) for k in keep], "n_levels": int(vals.nunique()),
+            "min_share": NOMINAL_MIN_SHARE,
+        }
+
+
+def _slug(value) -> str:
+    import re
+
+    return re.sub(r"[^a-z0-9]+", "_", str(value).lower()).strip("_")[:24]
+
+
 def build(cfg: Config) -> tuple[pd.DataFrame, dict]:
     """The harmonised static matrix and the schema that reproduces it."""
     raw = _raw_table()
@@ -184,7 +265,10 @@ def build(cfg: Config) -> tuple[pd.DataFrame, dict]:
     source = raw["source"].to_numpy()
     is_dk = source == "dk"
     feat = pd.DataFrame(index=raw.index)
-    schema: dict = {"numeric": {}, "categorical": {}, "country_auc_max": cfg.statics.country_auc_max}
+    schema: dict = {"numeric": {}, "categorical": {}, "ger_only_numeric": {},
+                    "ger_only_nominal": {},
+                    "country_auc_max": cfg.statics.country_auc_max,
+                    "include_ger_only": bool(cfg.statics.include_ger_only)}
 
     for name, (col, transform) in NUMERIC.items():
         v = pd.to_numeric(raw[col], errors="coerce").to_numpy(dtype=float)
@@ -232,6 +316,19 @@ def build(cfg: Config) -> tuple[pd.DataFrame, dict]:
         "classes": [n for _, _, n in CLC_LEVEL1],
     }
 
+    if cfg.statics.include_ger_only:
+        # Restrict to German wells before adding their exclusive columns.
+        # Keeping the Danish rows would make every "missing" indicator a perfect
+        # country flag -- 1 for every Danish well, 0 for every German one --
+        # which is the country dummy this module exists to avoid, arriving
+        # through the back door. A Germany-only run has no use for Danish rows
+        # anyway.d",d",d",d",
+        keep = source == "ger"
+        feat, source = feat[keep], source[keep]
+        ge = pd.read_csv(paths.GER_STATIC_CSV).drop_duplicates("MW_ID").set_index("MW_ID")
+        _add_ger_only(ge.reindex(feat.index), feat, schema)
+        schema["restricted_to"] = "ger"
+
     # A column that is constant across the pool carries no information and only
     # costs a parameter; dropping it here keeps the design matrix honest.
     dropped = [c for c in feat.columns if feat[c].nunique(dropna=False) <= 1]
@@ -244,14 +341,16 @@ def build(cfg: Config) -> tuple[pd.DataFrame, dict]:
 
 
 def write(cfg: Config, *, force: bool = False) -> pd.DataFrame:
-    if paths.STATICS.exists() and not force:
-        print(f"  statics: cached ({paths.STATICS.stat().st_size / 1e3:.0f} kB)")
-        return pd.read_parquet(paths.STATICS)
+    out = paths.statics_file(cfg.statics.include_ger_only)
+    if out.exists() and not force:
+        print(f"  statics: cached ({out.name}, {out.stat().st_size / 1e3:.0f} kB)")
+        return pd.read_parquet(out)
 
     paths.ensure_dirs()
     feat, schema = build(cfg)
-    feat.to_parquet(paths.STATICS, index=False)
-    paths.STATICS_SCHEMA.write_text(json.dumps(schema, indent=2))
+    feat.to_parquet(out, index=False)
+    paths.statics_schema_file(cfg.statics.include_ger_only).write_text(
+        json.dumps(schema, indent=2))
 
     ranked = [k for k, v in schema["numeric"].items() if v["within_country_rank"]]
     print(f"  statics: {len(feat)} wells x {len(schema['columns'])} features")
@@ -262,11 +361,24 @@ def write(cfg: Config, *, force: bool = False) -> pd.DataFrame:
         print(f"      {k:14s} AUC {v['country_auc']:.3f}  -> {mark}")
     if schema["dropped_zero_variance"]:
         print(f"    dropped zero-variance: {schema['dropped_zero_variance']}")
+    if cfg.statics.include_ger_only:
+        n_num = len(schema["ger_only_numeric"])
+        n_nom = sum(len(v["levels_kept"]) + 1 for v in schema["ger_only_nominal"].values())
+        print(f"    GER-only: {n_num} numeric + {n_nom} one-hot columns "
+              f"({', '.join(sorted(schema['ger_only_nominal']))})")
     return feat
 
 
-def load() -> pd.DataFrame:
-    return pd.read_parquet(paths.STATICS)
+def load(cfg: Config | None = None) -> pd.DataFrame:
+    """The static matrix this config asks for.
+
+    Two files exist: the shared one, and the Germany-only one carrying the
+    columns Denmark does not record. Which is loaded follows from the config
+    rather than from the caller, so a Germany-only run cannot accidentally be
+    scored against the shared matrix or the reverse.
+    """
+    ger_only = bool(cfg.statics.include_ger_only) if cfg is not None else False
+    return pd.read_parquet(paths.statics_file(ger_only))
 
 
 def feature_columns(df: pd.DataFrame | None = None) -> list[str]:

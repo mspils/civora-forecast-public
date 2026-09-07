@@ -90,6 +90,40 @@ def comparison_table(preds: pd.DataFrame, reference: str = "pooled_shape",
     return out
 
 
+def feature_ablation(case_tag: str, feature_set: str = "gerfeat", *,
+                     metric: str = "crps_m", source: str | None = None,
+                     n_boot: int = 2000, seed: int = 0) -> pd.DataFrame:
+    """What the extra static columns are worth, per model.
+
+    Reads the two prediction tables written from the *same* case table -- same
+    wells, same windows, same folds, same targets -- and pairs them case by
+    case. Because everything but the feature set is held fixed, the difference
+    is attributable: it is not "German wells are easier", it is the value of the
+    metadata Denmark does not collect. Negative ``diff`` means the extra columns
+    help.
+
+    Baselines ignore their features entirely, so any model appearing in both
+    tables with a non-zero difference is a bug, not a finding -- which makes
+    them a free consistency check on the pairing.
+    """
+    control = load(case_tag)
+    treated = load(paths.result_tag(case_tag, feature_set))
+    control["model"] = control["model"] + " [shared]"
+    treated["model"] = treated["model"] + f" [{feature_set}]"
+    both = pd.concat([control, treated], ignore_index=True)
+
+    shared = sorted({m.rsplit(" [", 1)[0] for m in control["model"]}
+                    & {m.rsplit(" [", 1)[0] for m in treated["model"]})
+    rows = [block_bootstrap(both, f"{m} [{feature_set}]", f"{m} [shared]", metric,
+                            n_boot=n_boot, seed=seed, source=source)
+            for m in shared]
+    out = pd.DataFrame(rows)
+    out["model"] = shared
+    out["significant"] = (out["hi"] < 0) | (out["lo"] > 0)
+    return out[["model", "n_cases", "n_blocks", "diff", "lo", "hi",
+                "p_better", "significant"]].sort_values("diff")
+
+
 def calibration(preds: pd.DataFrame, model: str, source: str | None = None) -> dict:
     """Coverage against nominal. The number a practitioner should see first.
 

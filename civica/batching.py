@@ -59,7 +59,7 @@ def build_batch(cases: pd.DataFrame, cfg, variant: str,
         ragged = RaggedPool(pool.load_variant(paths.pool_variant(variant),
                                               wells=cases["well"].unique().tolist()))
     if statics_df is None:
-        statics_df = statics.load()
+        statics_df = statics.load(cfg)
 
     x, columns = features.assemble(cases, statics_df)
     med = cases["med_stub_m"].to_numpy(dtype=float)

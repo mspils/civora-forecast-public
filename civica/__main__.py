@@ -45,6 +45,11 @@ def cmd_data(args) -> None:
 
     print("\nstatics")
     statics.write(cfg, force=args.force)
+    # Both feature sets, always. The German-only matrix costs seconds and its
+    # whole purpose is to be compared against the shared one on identical
+    # cases; building it on demand would make the two artefacts drift apart.
+    statics.write(config._override(cfg, ["statics", "include_ger_only"], True),
+                  force=args.force)
 
     print(f"\n-> {paths.DATA.relative_to(paths.ROOT)}")
 
@@ -74,7 +79,9 @@ def cmd_fit(args) -> None:
     from civica.models import registry
 
     cfg = config.load(args.yaml, variant=args.variant,
-                      **{"model.family": args.family, "window.mode": args.mode})
+                      **{"model.family": args.family, "window.mode": args.mode,
+                         "statics.include_ger_only": args.ger_features or None})
+    feat_set = "gerfeat" if cfg.statics.include_ger_only else None
 
     if args.final:
         from civica import predict as predict_mod
@@ -91,14 +98,17 @@ def cmd_fit(args) -> None:
     for variant in (v.strip() for v in args.variant.split(",")):
         tag = paths.tag(variant, cfg.window.mode)
         cases, folds, _ = cases_mod.load(tag)
+        rtag = paths.result_tag(tag, feat_set)
         names = registry.expand(args.models, cfg)
-        print(f"fit[{tag}]  {len(cases)} cases, {folds['fold'].nunique()} folds")
+        print(f"fit[{rtag}]  {len(cases)} cases, {folds['fold'].nunique()} folds"
+              + (f"  ({'all German metadata' if feat_set else 'shared features'})"))
         for name in names:
             preds = registry.cross_validate(
                 name, cases, folds, cfg, tag, progress=not args.quiet,
                 only_folds=([int(f) for f in args.only_folds.split(",")]
-                            if args.only_folds else None))
-            registry.write_predictions(preds, tag)
+                            if args.only_folds else None),
+                result_tag=rtag)
+            registry.write_predictions(preds, rtag)
             all_preds.append(preds)
 
     board = registry.add_skill(registry.summarise(pd.concat(all_preds), cfg))
@@ -226,6 +236,11 @@ def main(argv=None) -> None:
     f.add_argument("--holdout-neighbours", action="store_true",
                    help="with --final: fit WITHOUT wells near the targets (the "
                         "diagnostic variant; the default uses every well)")
+    f.add_argument("--ger-features", action="store_true",
+                   help="use the ~70 static columns Germany records and Denmark does "
+                        "not (borehole depth, screen length, aquifer medium, ...). "
+                        "Results are written under a separate tag so the same cases "
+                        "can be fitted both ways and the difference measured.")
     f.add_argument("--only-folds", default=None, metavar="K[,K...]",
                    help="run a single split instead of the full rotation, e.g. "
                         "--only-folds 0 holds out one fold's blocks (~20%% of "

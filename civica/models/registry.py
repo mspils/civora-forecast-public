@@ -131,7 +131,8 @@ _WARNED: set = set()
 def cross_validate(name: str, cases: pd.DataFrame, folds: pd.DataFrame, cfg,
                    case_tag: str, *, progress: bool = True,
                    score_train: bool = True,
-                   only_folds: list[int] | None = None) -> pd.DataFrame:
+                   only_folds: list[int] | None = None,
+                   result_tag: str | None = None) -> pd.DataFrame:
     """Fit and score one model across every fold. Returns per-case predictions.
 
     Scores the *training* wells as well as the held-out ones, tagged by ``split``.
@@ -146,6 +147,10 @@ def cross_validate(name: str, cases: pd.DataFrame, folds: pd.DataFrame, cfg,
     """
     batch = batching.build_batch(cases, cfg, case_tag)
     fingerprint = case_fingerprint(cases)
+    # Results, checkpoints and logs all key off this. It equals ``case_tag``
+    # unless the same cases are being fitted under a second feature set, in
+    # which case the two runs must not share a version counter either.
+    rtag = result_tag or case_tag
     wanted = sorted(folds["fold"].unique())
     if only_folds is not None:
         missing = set(only_folds) - set(wanted)
@@ -163,9 +168,11 @@ def cross_validate(name: str, cases: pd.DataFrame, folds: pd.DataFrame, cfg,
         # back to the run that produced it. The shared "tmp_<head>" directory
         # piled every variant and fold into one version counter.
         if hasattr(model, "run_dir"):
-            model.run_dir = paths.run_dir(case_tag, name) / f"fold_{fold}"
-            model.run_info = {"case_tag": case_tag, "model": name, "fold": int(fold),
-                              "case_fingerprint": fingerprint}
+            model.run_dir = paths.run_dir(rtag, name) / f"fold_{fold}"
+            model.run_info = {"case_tag": rtag, "model": name, "fold": int(fold),
+                              "case_fingerprint": fingerprint,
+                              "feature_set": ("ger_only" if cfg.statics.include_ger_only
+                                              else "shared")}
         model = model.fit(train, cfg)
 
         scored = base.score(model, val, cfg)
@@ -182,8 +189,10 @@ def cross_validate(name: str, cases: pd.DataFrame, folds: pd.DataFrame, cfg,
     if not rows:
         raise RuntimeError(f"{name}: no fold produced predictions")
     out = pd.concat(rows, ignore_index=True)
-    out["variant"] = case_tag
+    out["variant"] = rtag
     out["case_fingerprint"] = fingerprint
+    out["feature_set"] = "ger_only" if cfg.statics.include_ger_only else "shared"
+    out["n_features"] = int(batch.x.shape[1])
     # Recorded so a partial run is never mistaken for a full rotation when the
     # scoreboard is read back.
     out["n_folds_run"] = len(wanted)

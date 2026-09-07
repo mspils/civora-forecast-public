@@ -115,7 +115,12 @@ def build_target_cases(cfg: Config, variant: str, targets=TARGETS,
             "stub_start": s.index.min(), "stub_end": s.index.max(),
             "n_stub": len(s), "med_stub_m": med, "iqr_stub_m": iqr,
             "target_lo": int(lo), "target_hi": int(lo + len(s)),
-            "n_well": full_n, "n_target": len(s),
+            # What is left to score against once the stub is taken out: zero for
+            # the five 2025 sensors, 113 for DK_28399. It is NOT len(s) -- that
+            # is the stub -- and getting it wrong makes a well with no truth at
+            # all look like it has as much as it was given.
+            "n_well": full_n,
+            "n_target": (full_n - len(s)) if cfg.window.exclude_stub else full_n,
             "z_recharge": anom.z, "pct": anom.pct, "n_ref_years": anom.n_ref_years,
             **{f"z_ante_{y}y": v for y, v in ante.items()},
             **{f"f_{k}": v for k, v in feats.items()},
@@ -236,7 +241,7 @@ def predict(cfg: Config, case_tag: str, model_name: str, targets=TARGETS,
     if tcases.empty:
         raise RuntimeError("no target wells had a usable record")
 
-    x, columns = features.assemble(tcases, statics.load())
+    x, columns = features.assemble(tcases, statics.load(cfg))
     batch = batching.Batch(
         case_id=tcases["case_id"].to_numpy(),
         x=x.to_numpy(dtype=np.float32),

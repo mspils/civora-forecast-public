@@ -48,13 +48,14 @@ FORBIDDEN = ROOT / "logs" / "civica"
 CONFIG_DEFAULT = ROOT / "configs" / "civica" / "distribution.yaml"
 
 SOURCES = ("dk", "ger")
-VARIANTS = ("dk_daily", "dk_weekly", "dkger_weekly")
+VARIANTS = ("dk_daily", "dk_weekly", "ger_weekly", "dkger_weekly")
 
 #: Which pool files each variant is composed of. The three pools are built once;
 #: a variant is a choice of which to concatenate, not a separate materialisation.
 VARIANT_POOLS: dict[str, tuple[str, ...]] = {
     "dk_daily": ("dk_daily",),
     "dk_weekly": ("dk_weekly",),
+    "ger_weekly": ("ger_weekly",),
     "dkger_weekly": ("dk_weekly", "ger_weekly"),
 }
 
@@ -71,6 +72,25 @@ def pool_provenance(name: str) -> Path:
 WELLS = DATA / "wells.parquet"
 STATICS = DATA / "statics_shared.parquet"
 STATICS_SCHEMA = DATA / "statics_schema.json"
+
+
+def statics_file(include_ger_only: bool = False) -> Path:
+    """The static feature matrix.
+
+    A second file rather than extra columns in the shared one. The GER-only
+    columns are absent for every Danish well, so folding them into
+    ``statics_shared`` would hand a Danish well the German median for borehole
+    depth -- a country indicator dressed up as a measurement.
+    """
+    return DATA / ("statics_ger_only.parquet" if include_ger_only
+                   else "statics_shared.parquet")
+
+
+def statics_schema_file(include_ger_only: bool = False) -> Path:
+    return DATA / ("statics_ger_only_schema.json" if include_ger_only
+                   else "statics_schema.json")
+
+
 CLIMATE_CACHE = DATA / "climate_windows.parquet"
 
 
@@ -88,6 +108,18 @@ def tag(variant: str, mode: str) -> str:
 def pool_variant(case_tag: str) -> str:
     """Strip the window mode back off, to find which pools to read."""
     return case_tag.split("__")[0]
+
+
+def result_tag(case_tag: str, feature_set: str | None = None) -> str:
+    """Where results go, which is not always where the cases came from.
+
+    The same case table can be fitted under different feature sets -- the point
+    of the Germany-only ablation is to hold the wells, the windows and the folds
+    fixed and vary *only* what the model is shown. Cases carry no statics (those
+    are joined at batch-build time), so one case table serves both runs; only
+    the results need separating.
+    """
+    return case_tag if not feature_set else f"{case_tag}__{feature_set}"
 
 
 def cases(case_tag: str) -> Path:

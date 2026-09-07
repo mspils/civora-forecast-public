@@ -360,5 +360,5 @@ def load(case_tag: str):
             pd.read_parquet(paths.well_labels(case_tag)))
 
 
-def design_matrix(cases: pd.DataFrame):
-    return features.assemble(cases, statics.load())
+def design_matrix(cases: pd.DataFrame, cfg: Config | None = None):
+    return features.assemble(cases, statics.load(cfg))

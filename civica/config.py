@@ -167,6 +167,17 @@ class Statics:
     #: The AUC is still measured and reported for every feature, as a diagnostic.
     #: Set 0.75 to reinstate the rank transform for the separable columns.
     country_auc_max: float = 1.0
+    #: Add the ~20 descriptors Germany records and Denmark does not -- borehole
+    #: depth, screen length and position, aquifer medium, permeability class,
+    #: percolation rate, the extra MOHP terms.
+    #:
+    #: Only meaningful for a Germany-only run. They are blocked by default
+    #: because a model leaning on them could not be applied to a Danish well at
+    #: all, and median-imputing them for Denmark would create a country
+    #: indicator the model can exploit in training and never has at deployment.
+    #: Turned on, they answer a question worth asking directly: what is the
+    #: borehole metadata Denmark does not collect actually worth?
+    include_ger_only: bool = False
 
 
 @dataclass(frozen=True)
