@@ -128,19 +128,78 @@ def _safe_id(name: str) -> str:
 # Keys use the _safe_id convention (lowercase, underscores).
 
 # Wells excluded entirely: sensor malfunction / unreliable record.
+#
+# Revised 2026-08-20. Most of the "sudden permanent level shift" drops turned
+# out to be ONE event -- the 2024-06-18 logger changeover -- which is a
+# correctable offset, not a broken well. See LEVEL_SHIFTS below and
+# poster/PLAN.md "Husum well recovery". Only genuinely unusable records remain.
 DROPS: set[str] = {
-    "beo14",   # consistently unreliable
-    "beo05",   # consistently unreliable
-    "beo15",   # sudden permanent level shift, likely sensor/casing issue
-    "beo_11",  # sudden permanent level shift, likely sensor/casing issue
-    "beo21",   # sudden permanent level shift, likely sensor/casing issue
-    "beo08",   # sudden permanent level shift, likely sensor/casing issue
-    "beo04",   # sudden permanent level shift, likely sensor/casing issue
-    "beo02",   # sudden permanent level shift, likely sensor/casing issue
-    "beo_31",  # sudden permanent level shift, likely sensor/casing issue
-    "beo38_f1",   # not enough data
-    "beo25_f3",   # not enough data
+    # Reads exactly 0.000 from 2019-01-23 to 2024-04-13 (588 zeros): the sensor
+    # is dead for five of eight years, and the pre-2019 remainder is too short.
+    "beo05",
+    # Record starts 2020-09-28, after every train_end used here (2020-06-30),
+    # so it can never contribute a training window or a per-well scaler.
+    "beo14",
+    "beo38_f1",   # not enough data (logger extension only, no history)
+    "beo25_f3",   # not enough data (logger extension only, no history)
 }
+
+# Additive level corrections: value applied to every sample FROM `date` onward,
+# so the later segment is shifted back onto the earlier one.
+#
+# The 2024-06-18 entries are the logger changeover. Four of them independently
+# reproduce the offsets idaflex-forecast carries for the same physical wells
+# (its SensorManager device names in brackets) to within 0.1 m, which is what
+# makes them trustworthy rather than curve-fitted:
+#
+#     beo_11  -9.869  vs idaflex  -9.9412  [Schwesing_Bhf_Beo11]
+#     beo_31 +14.958  vs idaflex +15.0333  [Schwesing_Bhf_Beo31]
+#     beo08  +15.180  vs idaflex +15.3042  [Engelscher_Weg]
+#     beo21   -3.504  vs idaflex  -3.4748  [Spinkwang_Schwesing]
+#
+# Each was verified to fall OUTSIDE the Jan-Apr -> Jun-Sep change seen in every
+# other year, so it is a step and not seasonal recession. That test matters:
+# the four KEPT wells show a -0.29..-0.50 m apparent offset at the same seam
+# which is entirely within their normal seasonal range, and correcting it would
+# have introduced an error rather than removed one.
+LEVEL_SHIFTS: dict[str, list[tuple[str, float]]] = {
+    "beo_11": [("2024-06-18", -9.869)],
+    "beo_31": [("2024-06-18", 14.958)],
+    "beo08":  [("2024-06-18", 15.180)],
+    "beo21":  [("2024-06-18", -3.504)],
+    "beo04":  [("2024-06-18", -6.668)],
+    # Not the logger seam: an isolated sensor step. In May 2020 every one of the
+    # eleven other working wells FALLS (-0.21..-0.70 m, ordinary spring
+    # recession) while beo15 RISES -- no shared hydrology can do that.
+    #
+    # It is a RAMP, not a step: 2.738 m on 05-10 to 3.202 m on 05-17, spread
+    # over seven days. Dating the correction to 05-06 (the first date the
+    # rolling-median detector flagged) subtracted the full offset from days that
+    # were still at the pre-step level and carved a 0.4 m notch into the series
+    # exactly where the correction was supposed to remove one. The shift now
+    # starts AFTER the ramp completes, and the ramp itself is interpolated
+    # (see INTERPOLATE below) -- the two have to be set together.
+    #
+    # Size estimated against a reference (mean of the four clean wells,
+    # regressed on 18 months of pre-step data), not as a raw median difference:
+    # the naive figure is +0.347 m, but that nets off the seasonal fall beo15
+    # should have followed.
+    "beo15":  [("2020-05-18", 0.570)],
+}
+
+# Trailing dead segments: everything from `date` onward is dropped. Distinct
+# from a level shift -- the sensor stops reporting rather than jumping.
+TRUNCATE: dict[str, str] = {
+    # Clean seasonal signal 2017..2024-12, then flatlines to 0. Previously
+    # dropped as a "level shift", which it is not.
+    "beo02": "2024-12-25",
+}
+
+# Interior windows nulled out entirely (not interpolated -- too long for that).
+# Empty: beo14 was the only candidate and is dropped instead (its post-outage
+# record starts after train_end, so masking bought nothing). Kept as the hook
+# for the next long interior outage.
+MASK: dict[str, list[tuple[str, str]]] = {}
 
 # Periods to null-out and linearly interpolate (inclusive on both ends).
 # Reason: instrument error / maintenance gaps identified during QC.
@@ -150,6 +209,18 @@ INTERPOLATE: dict[str, list[tuple[str, str]]] = {
     "beo04": [("2018-11-08", "2018-11-24"), ("2019-01-18", "2019-02-02")],
     "beo02": [("2019-01-18", "2019-02-02")],
     "beo29_f1": [("2025-04-15", "2025-04-15")],
+    # Two episodes, both instrument rather than hydrology, found by comparing
+    # each value against its own 31-day rolling median (see husum_qc.py):
+    #   2018-11: a V-shaped excursion from 2.36 m down to -1.56 m and back
+    #     within 13 days -- 3.87 m of deviation, which no aquifer does. Reads
+    #     like the probe being pulled and reinserted.
+    #   2020-05: the ramp of the level shift itself (2.738 -> 3.202 m over seven
+    #     days). Must cover the whole ramp and end where LEVEL_SHIFTS starts,
+    #     or the corrected series keeps a notch at the join.
+    # Both matter out of proportion to their length: pastas fits a least-squares
+    # objective on the observations, so a -1.56 m excursion in an otherwise
+    # ~2.3 m series drags the whole calibration.
+    "beo15": [("2018-11-11", "2018-11-23"), ("2020-05-11", "2020-05-17")],
 }
 
 # Null-out + interpolate windows applied to EVERY kept well: bad logger
@@ -473,6 +544,33 @@ def build_dynamic(meta: pd.DataFrame) -> list[str]:
             continue
 
         series = gwl[[key]].rename(columns={key: "GWL"})
+
+        # 1. Level shifts FIRST: everything downstream (trim, mask, interpolate)
+        #    reads levels, so they have to be on one datum before any of it.
+        for date, offset in LEVEL_SHIFTS.get(key, []):
+            series.loc[date:, "GWL"] -= offset
+            print(f"  Level shift: {key} {offset:+.3f} m from {date}")
+
+        # 2. Trailing dead segment.
+        if (cut := TRUNCATE.get(key)) is not None:
+            n = int(series.loc[cut:, "GWL"].notna().sum())
+            series = series.loc[:cut].iloc[:-1] if len(series.loc[:cut]) else series
+            print(f"  Truncated: {key} at {cut} ({n} samples dropped)")
+
+        # 3. Interior outages: nulled and NOT interpolated - too long to invent.
+        #    Dataset_GEMS skips wells with NaNs, so the well is split by trimming
+        #    to the longer surviving side rather than carrying a hole.
+        for start, end in MASK.get(key, []):
+            series.loc[start:end, "GWL"] = float("nan")
+        if MASK.get(key):
+            valid = series["GWL"].notna()
+            groups = (valid != valid.shift()).cumsum()[valid]
+            longest = groups.value_counts().idxmax()
+            keep = groups[groups == longest].index
+            print(f"  Masked: {key} -> longest clean run "
+                  f"{keep.min().date()}..{keep.max().date()} ({len(keep)} samples)")
+            series = series.loc[keep.min():keep.max()]
+
         # Trim to the well's observed span.
         first, last = series["GWL"].first_valid_index(), series["GWL"].last_valid_index()
         series = series.loc[first:last]

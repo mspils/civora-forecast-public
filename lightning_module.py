@@ -94,7 +94,8 @@ class LightningModule_GEMS(CustomLightningModule):
         return batch_x, point, batch_y
 
 
-def predict_per_member(model, dataset, batch_size=None, num_workers=0, wells=None):
+def predict_per_member(model, dataset, batch_size=None, num_workers=0, wells=None,
+                       model_quantiles=False):
     """Run a trained ``LightningModule_GEMS`` over a
     :class:`Dataset_GEMS_Forecast` and return per-(well, issuance,
     ensemble member, step) predictions in long-format.
@@ -173,23 +174,51 @@ def predict_per_member(model, dataset, batch_size=None, num_workers=0, wells=Non
     bs = int(batch_size) if batch_size is not None else int(getattr(model.args, "batch_size", 256))
     loader = DataLoader(sub_dataset, batch_size=bs, shuffle=False, num_workers=num_workers)
 
+    # A pinball-trained model carries its OWN predictive interval in its
+    # quantile head, which is a different and independent source of uncertainty
+    # from the weather ensemble. It matters most exactly where the ensemble
+    # says nothing: under perfect foresight the members are deduplicated, the
+    # ensemble spread is identically zero, and the model quantiles are the only
+    # interval there is. predict_step drops them unless asked (it returns the
+    # median as `pred`), so opt in and carry them alongside.
+    want_q = bool(model_quantiles) and getattr(model, "quantiles", None) is not None
+    if model_quantiles and not want_q:
+        warnings.warn(
+            "model_quantiles=True on a point model (no quantile head); "
+            "returning the point prediction only.", stacklevel=2)
+    if want_q:
+        model.set_return_quantiles(True)
+
     model.eval()
     device = model.device
-    preds, trues = [], []
-    with torch.no_grad():
-        for batch in tqdm(loader):
-            moved = [t.to(device) if torch.is_tensor(t) else t for t in batch]
-            _x, p, t = model.predict_step(moved, 0)
-            # predict_step indexes target/base via a 1-element list, so
-            # outputs may carry a trailing feature dim of size 1.
-            if p.ndim == 3 and p.shape[-1] == 1:
-                p = p.squeeze(-1)
-            if t.ndim == 3 and t.shape[-1] == 1:
-                t = t.squeeze(-1)
-            preds.append(p.cpu())
-            trues.append(t.cpu())
+    preds, trues, quants = [], [], []
+    try:
+        with torch.no_grad():
+            for batch in tqdm(loader):
+                moved = [t.to(device) if torch.is_tensor(t) else t for t in batch]
+                out = model.predict_step(moved, 0)
+                if want_q:
+                    _x, p, t, q = out
+                    # [B,pred_len,n_targets,n_q] -> [B,pred_len,n_q]
+                    if q.ndim == 4 and q.shape[2] == 1:
+                        q = q.squeeze(2)
+                    quants.append(q.cpu())
+                else:
+                    _x, p, t = out
+                # predict_step indexes target/base via a 1-element list, so
+                # outputs may carry a trailing feature dim of size 1.
+                if p.ndim == 3 and p.shape[-1] == 1:
+                    p = p.squeeze(-1)
+                if t.ndim == 3 and t.shape[-1] == 1:
+                    t = t.squeeze(-1)
+                preds.append(p.cpu())
+                trues.append(t.cpu())
+    finally:
+        if want_q:
+            model.set_return_quantiles(False)  # leave the model as we found it
     preds = torch.cat(preds, dim=0)
     trues = torch.cat(trues, dim=0)
+    quants = torch.cat(quants, dim=0) if want_q else None
     n_samples, pred_len = preds.shape
 
     # Per-well un-scale (target's original units) and collect per-sample
@@ -205,6 +234,7 @@ def predict_per_member(model, dataset, batch_size=None, num_workers=0, wells=Non
     members_per_sample: list[int] = []
     unscaled_pred = preds.clone()
     unscaled_true = trues.clone()
+    unscaled_q = quants.clone() if quants is not None else None
     pos = 0
     for ts_id, window_starts in well_walk:
         n_well = len(window_starts)
@@ -214,6 +244,11 @@ def predict_per_member(model, dataset, batch_size=None, num_workers=0, wells=Non
             scale = float(sc.scale_[target_idx])
             unscaled_pred[pos:pos + n_well] = preds[pos:pos + n_well] * scale + mean
             unscaled_true[pos:pos + n_well] = trues[pos:pos + n_well] * scale + mean
+            if unscaled_q is not None:
+                # Every quantile lives on the same per-well scale as the point
+                # prediction, so the same affine un-scaling applies to all of
+                # them; broadcasting over the trailing quantile axis.
+                unscaled_q[pos:pos + n_well] = quants[pos:pos + n_well] * scale + mean
         for (s_begin, R_idx, m_idx) in window_starts:
             ts_ids_per_sample.append(ts_id)
             origins_per_sample.append(issuance_np[R_idx])
@@ -235,6 +270,12 @@ def predict_per_member(model, dataset, batch_size=None, num_workers=0, wells=Non
         "pred":            unscaled_pred.numpy().ravel(),
         "true":            unscaled_true.numpy().ravel(),
     })
+    if unscaled_q is not None:
+        # Named by the model's own levels, and prefixed `model_` so nothing
+        # confuses them with the ENSEMBLE quantiles ensemble_to_series derives
+        # by spreading over members. The two answer different questions.
+        for i, q in enumerate(model.quantiles):
+            df[f"model_q{int(round(q * 100)):02d}"] = unscaled_q[..., i].numpy().ravel()
     return df.set_index(["ts_id", "forecast_origin", "member", "forecast_step"]).sort_index()
 
 
