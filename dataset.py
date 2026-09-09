@@ -1069,12 +1069,22 @@ class Dataset_GEMS_Forecast(Dataset_GEMS):
         self._issuance_dates: pd.DatetimeIndex | None = None
         self._days_until_monday: np.ndarray | None = None
         super().__init__(*args, **kwargs)
-        # Real-forecast dataset requires the forecast cols to exist.
+        # Without forecast columns there is nothing to inject, so the class
+        # degrades to a WINDOWS-ONLY set: the same issuance-anchored windows
+        # (same wells, same origins, same target rows) carrying plain
+        # shift-mode samples. That is what makes a `use_forecasts: false` run
+        # scorable per lead time at all -- otherwise it has no curve to compare
+        # against R1's, only a whole-horizon test aggregate. Injection is
+        # forced off on the INSTANCE; the class attribute stays True.
         if not self.use_forecasts:
-            raise ValueError(
-                "Dataset_GEMS_Forecast requires use_forecasts=True - the "
-                "(R, m) per-sample logic operates on evaporation_pred / "
-                "precipitation_pred which use_forecasts=False suppresses."
+            self.INJECT_FORECASTS = False
+            warnings.warn(
+                "use_forecasts=False: Dataset_GEMS_Forecast is running in "
+                "windows-only mode. The issuance-anchored windows are built as "
+                "usual, but no (R, m) forecast is injected and the member "
+                "dimension collapses to one sample per (s_begin, R) -- without "
+                "injection every member would be an identical copy.",
+                stacklevel=2,
             )
 
     # ------------------------------------------------------------------
@@ -1293,8 +1303,14 @@ class Dataset_GEMS_Forecast(Dataset_GEMS):
                 # issuance row, so require s_end = row_idx + 1 <= max_s_end.
                 if max_s_end is not None and (row_idx + 1) > max_s_end:
                     continue
-                # Members without padded NaN at this grid cell.
-                for m in np.where(valid_cell[:, R_idx])[0]:
+                # Members without padded NaN at this grid cell. In windows-only
+                # mode (use_forecasts=False) nothing is injected, so all members
+                # would produce byte-identical samples -- keep one. The member
+                # index is still recorded so the sample triple keeps its shape.
+                members = np.where(valid_cell[:, R_idx])[0]
+                if not self.INJECT_FORECASTS and len(members):
+                    members = members[:1]
+                for m in members:
                     windows.append((s_begin, R_idx, int(m)))
 
             if windows:
@@ -1304,8 +1320,13 @@ class Dataset_GEMS_Forecast(Dataset_GEMS):
                 data["window_starts"] = windows
                 data["lat_idx"] = lat_idx
                 data["lon_idx"] = lon_idx
-                data["scaler_evap"] = (float(sc.mean_[-2]), float(sc.scale_[-2]))
-                data["scaler_precip"] = (float(sc.mean_[-1]), float(sc.scale_[-1]))
+                if self.use_forecasts:
+                    # The last two dynamic columns ARE evaporation_pred /
+                    # precipitation_pred only while use_forecasts is on; without
+                    # them [-2]/[-1] would silently pick two unrelated weather
+                    # columns and hand them out as forecast scalers.
+                    data["scaler_evap"] = (float(sc.mean_[-2]), float(sc.scale_[-2]))
+                    data["scaler_precip"] = (float(sc.mean_[-1]), float(sc.scale_[-1]))
                 new_mw_list.append(ts_id)
                 #vergleich = self._precip_fc_da.sel(forecast_reference_time="2022-01-01",number=0).values
                 #pd.DataFrame(np.diff(vergleich,axis=0,prepend=0)[:,lat_idx,lon_idx]).describe()

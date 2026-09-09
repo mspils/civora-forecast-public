@@ -52,8 +52,10 @@ import pandas as pd
 import torch
 from forecastlib.data_provider.data_module import CustomDataModule
 from forecastlib.utils.tools import load_model_settings
+from tqdm import tqdm
 
 from dataset import (
+    DATASET_MODES,
     _DK_KW,
     _GER_KW,
     _HUS_KW,
@@ -192,6 +194,136 @@ def build_forecast_set(run_dir, flag="test", full_series=False, device=None, for
 
 
 # ---------------------------------------------------------------------------
+# Dense evaluation: a window at EVERY test row, not only at ECMWF issuances
+# ---------------------------------------------------------------------------
+def build_dense_set(run_dir, flag="test", device=None, full_series=False):
+    """The SHIFT-MODE test set, i.e. one window per valid row.
+
+    The issuance-anchored sets score only the ~monthly origins an ECMWF file
+    exists for. That sparse, regularly spaced origin grid is what makes every
+    skill-vs-lead curve ripple on a ~4.35-step cycle (PLAN.md Phase 3e): the
+    pooled target dates at step j occupy a 7-day window that walks through the
+    month and wraps every 30.44/7 steps. A dense grid has no such comb, so this
+    is also the control for that explanation.
+
+    Only meaningful for the two cases where no real forecast is needed:
+
+    * a run trained with ``use_forecasts: false`` -- the shift-mode window IS
+      its input, nothing is missing;
+    * a forecast-trained run, in which case shift mode fills
+      evaporation_pred / precipitation_pred with the MEASURED values shifted
+      forward, i.e. this is the PERFECT-foresight pass.
+
+    It cannot represent a real ECMWF forecast: outside the issuance dates
+    there is no forecast to inject.
+    """
+    run_dir = Path(run_dir)
+    dm_args = load_model_settings(run_dir, device)
+    name = str(dm_args.data)
+    has_dk, has_ger, has_hus = "DK" in name, "GER" in name, "HUS" in name
+    key = ("combined_hus" if (has_dk and has_ger and has_hus) else
+           "combined" if (has_dk and has_ger) else
+           "ger_hus" if (has_ger and has_hus) else
+           "ger" if has_ger else "dk" if has_dk else "hus")
+    dm_args.data = DATASET_MODES[key]
+    if full_series:
+        dm_args.eval_full_series = True
+    checkpoint_path = next((run_dir / "checkpoints").iterdir())
+    dm = CustomDataModule.load_from_checkpoint(
+        checkpoint_path, map_location=resolve_device(device), args=dm_args)
+    return {"train": dm.train_set, "val": dm.val_set, "test": dm.test_set}[flag]
+
+
+def predict_dense(model, dataset, batch_size=None, num_workers=0, wells=None):
+    """``predict_per_member`` for a plain :class:`Dataset_GEMS`.
+
+    Same long format -- (ts_id, forecast_origin, member, forecast_step, pred,
+    true) -- so everything downstream (``ensemble_to_series``,
+    ``per_well_step_metrics``, ``skill_by_step``) applies unchanged. Two
+    differences from the forecast case, both structural rather than optional:
+
+    * ``window_starts`` holds plain ``s_begin`` ints, not (s_begin, R, m)
+      triples, so the origin is not an ECMWF issuance. It is the date of the
+      LAST ENCODER ROW, ``s_begin + seq_len - 1`` -- the same convention the
+      issuance-anchored path uses, where R is snapped onto that row.
+    * there is exactly one "member" (0). Nothing is injected, so an ensemble
+      dimension would be identical copies.
+    """
+    from torch.utils.data import DataLoader, Subset
+
+    if hasattr(dataset, "_issuance_dates"):
+        raise TypeError(
+            "predict_dense expects a plain Dataset_GEMS; this is a "
+            f"{type(dataset).__name__}. Use predict_per_member for those.")
+
+    selected, well_walk, last = [], [], 0
+    keep = set(wells) if wells is not None else None
+    if keep is not None:
+        unknown = keep - set(dataset.mw_list)
+        if unknown:
+            warnings.warn(f"predict_dense: dropping {sorted(unknown)} - not in "
+                          "dataset.mw_list", stacklevel=2)
+            keep -= unknown
+    for cut_off, ts_id in zip(dataset.cutoffs[1:], dataset.mw_list, strict=False):
+        if keep is None or ts_id in keep:
+            selected.extend(range(last, cut_off))
+            well_walk.append((ts_id, dataset.well_data[ts_id]["window_starts"]))
+        last = cut_off
+    if not selected:
+        raise ValueError(f"No wells selected; requested {sorted(keep or [])[:5]}")
+
+    sub = Subset(dataset, selected) if keep is not None else dataset
+    bs = int(batch_size) if batch_size is not None else int(
+        getattr(model.args, "batch_size", 256))
+    loader = DataLoader(sub, batch_size=bs, shuffle=False, num_workers=num_workers)
+
+    model.eval()
+    preds, trues = [], []
+    with torch.no_grad():
+        for batch in tqdm(loader, desc="dense"):
+            moved = [t.to(model.device) if torch.is_tensor(t) else t for t in batch]
+            _x, p, t = model.predict_step(moved, 0)
+            if p.ndim == 3 and p.shape[-1] == 1:
+                p = p.squeeze(-1)
+            if t.ndim == 3 and t.shape[-1] == 1:
+                t = t.squeeze(-1)
+            preds.append(p.cpu())
+            trues.append(t.cpu())
+    preds, trues = torch.cat(preds), torch.cat(trues)
+    n_samples, pred_len = preds.shape
+
+    target_idx = model.target_idx
+    if hasattr(target_idx, "__len__"):
+        target_idx = int(target_idx[0])
+
+    ts_ids, origins = [], []
+    up, ut = preds.clone(), trues.clone()
+    pos = 0
+    for ts_id, starts in well_walk:
+        n = len(starts)
+        sc = dataset.dynamic_scalers.get(ts_id)
+        if sc is not None:
+            mean, scale = float(sc.mean_[target_idx]), float(sc.scale_[target_idx])
+            up[pos:pos + n] = preds[pos:pos + n] * scale + mean
+            ut[pos:pos + n] = trues[pos:pos + n] * scale + mean
+        idx = dataset.well_data[ts_id]["data_x_raw"].index
+        for s_begin in starts:
+            ts_ids.append(ts_id)
+            origins.append(idx[int(s_begin) + dataset.seq_len - 1])
+        pos += n
+
+    sample_long = np.repeat(np.arange(n_samples), pred_len)
+    return pd.DataFrame({
+        "ts_id": np.asarray(ts_ids)[sample_long],
+        "forecast_origin": np.asarray(origins, dtype="datetime64[ns]")[sample_long],
+        "member": 0,
+        "forecast_step": np.tile(np.arange(1, pred_len + 1), n_samples),
+        "pred": up.numpy().ravel(),
+        "true": ut.numpy().ravel(),
+    }).set_index(["ts_id", "forecast_origin", "member", "forecast_step"])
+
+
+# ---------------------------------------------------------------------------
 # Zero-shot GER -> Husum
 # ---------------------------------------------------------------------------
 def husum_wells(hus_root="dataset/groundwater/husum", hus_data="dynamic"):
@@ -250,7 +382,8 @@ def _check_husum_compat(dm_args, hus_root, ger_root=None):
 
 
 def build_husum_eval_set(run_dir, device=None, full_series=False,
-                         hus_root="dataset/groundwater/husum", hus_data="dynamic"):
+                         hus_root="dataset/groundwater/husum", hus_data="dynamic",
+                         dense=False):
     """Real-ECMWF-forecast test set for zero-shot evaluation of a GER- or
     combined(DK+GER)-trained run on the Husum wells.
 
@@ -288,13 +421,15 @@ def build_husum_eval_set(run_dir, device=None, full_series=False,
         # combined runs already carry gems_dk_root / gems_ger_root (or their
         # defaults); the GER static path for the compat check comes from there.
         ger_root = getattr(dm_args, "gems_ger_root", "dataset/GEMS-GER_data")
-        dm_args.data = _Dataset_GEMS_DK_GER_HUS_Forecast
+        dm_args.data = (DATASET_MODES["combined_hus"] if dense
+                        else _Dataset_GEMS_DK_GER_HUS_Forecast)
     else:
         # single-source GER run: its root_path doubles as the GER source root.
         ger_root = getattr(dm_args, "root_path", "dataset/GEMS-GER_data")
         dm_args.gems_ger_root = ger_root
         dm_args.gems_ger_data = getattr(dm_args, "data_path", "dynamic")
-        dm_args.data = _Dataset_GEMS_GER_HUS_Forecast
+        dm_args.data = (DATASET_MODES["ger_hus"] if dense
+                        else _Dataset_GEMS_GER_HUS_Forecast)
 
     dm_args.dynamic_cols_hus = _check_husum_compat(dm_args, hus_root, ger_root)
     dm_args.gems_hus_root = str(hus_root)
@@ -404,7 +539,8 @@ def _check_dk_compat(dm_args):
 
 
 def build_dk_eval_set(run_dir, device=None, full_series=False,
-                      dk_root="dataset/denmark_data", dk_data="dynamic"):
+                      dk_root="dataset/denmark_data", dk_data="dynamic",
+                      dense=False):
     """Danish forecast test set for zero-shot GER -> DK, or the run's own set.
 
     Two paths, chosen from the run's saved ``args.data``:
@@ -434,8 +570,16 @@ def build_dk_eval_set(run_dir, device=None, full_series=False,
 
     if "DK" in name:
         print(f"[transfer_eval] {name} already includes the DK source; using "
-              "the run's own forecast test set (its sampled DK wells are "
-              "already held out).")
+              "the run's own "
+              f"{'dense (every row)' if dense else 'forecast'} test set "
+              "(its sampled DK wells are already held out).")
+        # This branch delegates, so it has to honour `dense` too -- otherwise a
+        # DK-trained run (dk_local, combined_weekly) silently comes back as a
+        # *_Forecast set and predict_dense rejects it. The GER-trained branch
+        # below picks the class itself and was already covered.
+        if dense:
+            return build_dense_set(run_dir, flag="test",
+                                   full_series=full_series, device=device)
         return build_forecast_set(run_dir, flag="test",
                                   full_series=full_series, device=device)
 
@@ -450,7 +594,8 @@ def build_dk_eval_set(run_dir, device=None, full_series=False,
     dm_args.gems_ger_data = getattr(dm_args, "data_path", "dynamic")
     dm_args.gems_dk_root = str(dk_root)
     dm_args.gems_dk_data = dk_data
-    dm_args.data = _Dataset_GEMS_DK_GER_Forecast
+    dm_args.data = (DATASET_MODES["combined"] if dense
+                    else _Dataset_GEMS_DK_GER_Forecast)
 
     compatible = dk_clc_compatible(dk_root, ger_root)
     all_dk = dk_wells(dk_root, dk_data)
@@ -856,6 +1001,19 @@ def main():
                         "and combined mode.")
     p.add_argument("--dk-root", default="dataset/denmark_data",
                    help="Root of the DK source (default: dataset/denmark_data).")
+    p.add_argument("--dense", action="store_true",
+                   help="Score EVERY window in the test split, not only the "
+                        "~monthly ECMWF issuances: one origin per row. Only "
+                        "meaningful without a real forecast -- for a "
+                        "use_forecasts:false run it is simply its own input, "
+                        "for a forecast-trained run shift mode supplies the "
+                        "measured weather, i.e. the PERFECT-foresight pass. "
+                        "Its purpose is the control for the ~4.35-step ripple "
+                        "(PLAN.md Phase 3e): a dense origin grid has no "
+                        "monthly comb to alias against, so a curve that is "
+                        "still wavy here would refute that explanation. "
+                        "Combines with --husum / --dk / --ger for the target "
+                        "source; the target's own holdout logic is unchanged.")
     p.add_argument("--ger", action="store_true",
                    help="Evaluate on the run's held-out GERMAN wells (MW_*), "
                         "the in-domain counterpart to --husum / --dk. Requires "
@@ -915,14 +1073,15 @@ def main():
     if args.husum:
         ds = build_husum_eval_set(args.run_dir, device=args.device,
                                   full_series=args.full_series,
-                                  hus_root=args.husum_root)
+                                  hus_root=args.husum_root, dense=args.dense)
         target_wells = args.wells or husum_wells(args.husum_root)
         with_windows = [w for w in target_wells if w in ds.mw_list]
         print(f"[transfer_eval] GER -> Husum zero-shot: {len(with_windows)}/"
               f"{len(target_wells)} Husum wells have forecast windows in the test set.")
     elif args.dk:
         ds = build_dk_eval_set(args.run_dir, device=args.device,
-                               full_series=args.full_series, dk_root=args.dk_root)
+                               full_series=args.full_series, dk_root=args.dk_root,
+                               dense=args.dense)
         target_wells = args.wells or dk_eval_targets(ds.args, dk_root=args.dk_root)
         with_windows = [w for w in target_wells if w in ds.mw_list]
         print(f"[transfer_eval] DK evaluation: {len(with_windows)}/"
@@ -933,8 +1092,11 @@ def main():
             p.error(f"--ger needs a run whose data includes the GER source, but "
                     f"{args.run_dir} trained on {model.args.data}. Use --dk or "
                     "--husum, or drop the flag to score its own test set.")
-        ds = build_forecast_set(args.run_dir, flag="test",
-                                full_series=args.full_series, device=args.device)
+        ds = (build_dense_set(args.run_dir, flag="test",
+                              full_series=args.full_series, device=args.device)
+              if args.dense else
+              build_forecast_set(args.run_dir, flag="test",
+                                 full_series=args.full_series, device=args.device))
         held = resolve_holdout_wells(ds.args)
         # Narrow to MW_* explicitly. On a combined run `held` also carries the 47
         # DK holdouts, and pooling them into a "GER" number would misreport a
@@ -947,8 +1109,11 @@ def main():
               f"the test set"
               + (f" ({skipped} non-GER holdouts excluded)." if skipped else "."))
     else:
-        ds = build_forecast_set(args.run_dir, flag="test",
-                                full_series=args.full_series, device=args.device)
+        ds = (build_dense_set(args.run_dir, flag="test",
+                              full_series=args.full_series, device=args.device)
+              if args.dense else
+              build_forecast_set(args.run_dir, flag="test",
+                                 full_series=args.full_series, device=args.device))
         target_wells = args.wells
         held = resolve_holdout_wells(ds.args)
         print(f"[transfer_eval] {len(held)} holdout wells; "
@@ -961,11 +1126,33 @@ def main():
         print("[transfer_eval] PERFECT-FORESIGHT view: same windows and origins, "
               "measured weather instead of ECMWF members (members deduplicated).")
 
-    _df, series, step_metrics, agg_metrics = zero_shot_eval(
-        model, ds, wells=target_wells, metric_names=args.metrics,
-        batch_size=args.batch_size, num_workers=args.num_workers,
-        model_quantiles=args.model_quantiles and getattr(model, "quantiles", None) is not None,
-    )
+    if args.dense:
+        # Same wells, same splits -- only the ORIGIN GRID changes, from the
+        # ~monthly issuances to every row. Built from the run itself rather
+        # than from `ds`, because the issuance anchoring is baked into the
+        # forecast set's window_starts and cannot be widened after the fact.
+        if getattr(model.args, "use_forecasts", True) and not args.perfect:
+            print("[transfer_eval] NOTE: --dense on a forecast-trained run is "
+                  "the PERFECT-foresight pass (shift mode fills the forecast "
+                  "columns with measured values). There is no real ECMWF "
+                  "forecast outside the issuance dates.")
+        # `ds` was ALREADY built dense by the target branch above -- rebuilding
+        # here would throw the target away and silently score the run on its
+        # own source instead of on Husum / DK.
+        _df = predict_dense(model, ds, batch_size=args.batch_size,
+                            num_workers=args.num_workers, wells=target_wells)
+        series = ensemble_to_series(_df)
+        step_metrics = per_well_step_metrics(series, args.metrics)
+        agg_metrics = per_well_aggregate_metrics(series, args.metrics)
+        n_org = series.index.get_level_values("forecast_origin").nunique()
+        print(f"[transfer_eval] DENSE: {n_org} origins (one per test row) "
+              f"instead of the ~monthly issuances.")
+    else:
+        _df, series, step_metrics, agg_metrics = zero_shot_eval(
+            model, ds, wells=target_wells, metric_names=args.metrics,
+            batch_size=args.batch_size, num_workers=args.num_workers,
+            model_quantiles=args.model_quantiles and getattr(model, "quantiles", None) is not None,
+        )
     curve = skill_by_step(step_metrics, args.metrics)
     n_wells = step_metrics.index.get_level_values("ts_id").nunique()
 
