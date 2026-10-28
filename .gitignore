@@ -10,10 +10,10 @@ uv.lock
 screenlog.0
 .venv/
 results/
-poster/results_4wells/
-poster/results/
-poster/results_archive_seq13/
-poster/figures/
+studies/poster/results_4wells/
+studies/poster/results/
+studies/poster/results_archive_seq13/
+studies/poster/figures/
 
 # separate repo, to be moved out of this tree
 idaflex-forecast/

@@ -10,7 +10,7 @@ later.
 | [packages/gwl-forecast](packages/gwl-forecast/README.md) | GWL forecasting and transfer evaluation (TFT etc. on forecastlib), pastas baselines |
 | [packages/gwl-dist](packages/gwl-dist/README.md) | long-run GWL distributions from short records (import name `civica`) |
 | [apps/civica-dashboard](apps/civica-dashboard/README.md) | weekly forecasts, alerts and a dashboard for selected wells (import name `civica_forecasting`) |
-| [poster/](poster/PLAN.md) | the finished Husum forecasting poster |
+| [studies/poster](studies/poster/PLAN.md) | the finished Husum forecasting poster (archive: scripts, configs, results) |
 
 Dependencies point downwards only: the dashboard and the poster use
 `gwl-forecast`, which uses `gwl-data`; `civica` uses `gwl-data` only.
