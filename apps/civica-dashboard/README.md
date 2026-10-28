@@ -1,11 +1,12 @@
-# `civica_forecasting/` — GWL forecasts for specific wells
+# civica-dashboard (`civica_forecasting`) — GWL forecasts for specific wells
 
 Weekly groundwater-level forecasts for a handful of chosen wells, typically
 recently installed sensors such as the five Odense civica wells
 (`DK_35163 DK_35196 DK_35229 DK_35230 DK_35262`, running since 2025-11).
 
-Not to be confused with `civica/`, which estimates long-run level
-distributions and does not forecast.
+Not to be confused with `civica` (package `gwl-dist`), which estimates long-run
+level distributions and does not forecast. Code is in `src/civica_forecasting/`;
+run everything from the project root, since the configs use paths relative to it.
 
 | file | role |
 |---|---|
@@ -19,8 +20,8 @@ distributions and does not forecast.
 | `ens.py` | forecasts driven by the ECMWF 15-day ensemble |
 | `load.py` | `load_forecaster()`: a trained run plus a dataset over only those wells, in seconds |
 | `data.py` | the few-well dataset classes (`LocalDataset`, `LocalForecastDataset`) |
-| `configs/civica_forecasting/service.yaml` | wells, models, refresh interval, store path |
-| `configs/civica_forecasting/gemsdk_tft_combined_w12p8.yaml` | the model: DK+GER, 12 weeks in, 8 out |
+| `configs/service.yaml` | wells, models, refresh interval, store path |
+| `configs/gemsdk_tft_combined_w12p8.yaml` | the model: DK+GER, 12 weeks in, 8 out |
 
 ## Operation
 
@@ -103,7 +104,7 @@ that only in June, and the Danish ERA5 is behind that again (step 1). The
 w12p8 config needs 12 weeks:
 
 ```bash
-gwl-train --yaml configs/civica_forecasting/gemsdk_tft_combined_w12p8.yaml --gpu 0
+gwl-train --yaml apps/civica-dashboard/configs/gemsdk_tft_combined_w12p8.yaml --gpu 0
 ```
 
 Six arms, all pinball + per_var, under

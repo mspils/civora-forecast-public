@@ -44,7 +44,9 @@ import yaml
 from civica_forecasting.store import DEFAULT_DB, Store
 from gwl_data import paths
 
-DEFAULT_CONFIG = Path("configs/civica_forecasting/service.yaml")
+#: This app's folder: src/civica_forecasting/../..
+APP_ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_CONFIG = APP_ROOT / "configs" / "service.yaml"
 
 
 def load_config(path: Path | str = DEFAULT_CONFIG) -> dict:
