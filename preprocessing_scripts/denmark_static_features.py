@@ -134,6 +134,11 @@ EU_MOHP_STUDY_AREA   = "hy248pm2476/DNK_adm0.shp"
 WATSON_BASE_URL = "https://api.calypso.watsonc.dk"
 
 
+def daily_utc_mean(hourly: pd.Series) -> pd.Series:
+    """Mean of hourly GWL bins (tz-naive UTC index) per UTC day."""
+    return hourly.groupby(hourly.index.normalize()).mean()
+
+
 class WatsonCAPI:
     """
     Client for the WatsonC REST API (https://sensor.watsonc.dk).
@@ -192,22 +197,47 @@ class WatsonCAPI:
         stop: str = "2026-12-31",
     ) -> pd.DataFrame:
         """
-        Download daily-averaged GWL for one time series.
+        Download GWL for one time series as means per UTC day (the ERA5 day).
 
-        Returns DataFrame with DatetimeIndex and column 'GWL'.
+        Returns DataFrame with a tz-naive daily DatetimeIndex and column 'GWL'.
+
+        Why the API's hourly aggregation and not its daily one: ``agg=day``
+        always bins by the Danish calendar day and stamps every bin at local
+        midnight -- for a logger that is the mean of that local day, but a
+        well read once a day AT local midnight comes back identically stamped,
+        and that single reading was taken at 22:00/23:00 UTC of the day
+        BEFORE. No daily labelling is right for both (checked on DK_26493,
+        whose record switches between the two on 2025-07-04: with the old
+        labels, logger days sat a day early while the midnight readings were
+        right). ``agg=hour`` keeps each bin's exact time, so averaging the
+        bins per UTC day is correct for both.
         """
+        hourly = self.get_gwl_hourly(ts_id, start=start, stop=stop)
+        if hourly.empty:
+            return pd.DataFrame()
+        df = daily_utc_mean(hourly).to_frame("GWL")
+        df.index.name = None
+        return df
+
+    def get_gwl_hourly(self, ts_id: int, start: str = "1990-01-01",
+                       stop: str = "2026-12-31") -> pd.Series:
+        """The API's hourly bins (``agg=hour``, mean of the readings in each
+        hour) with a tz-naive UTC index. Loggers give up to 24 per day, wells
+        read once a day one; see ``get_gwl_timeseries`` for why the daily
+        values are built from these."""
         r = self.session.get(
             f"{WATSON_BASE_URL}/data/timeseriesV2/{ts_id}",
-            params={"start": start, "stop": stop, "agg": "day", "aggfunc": "avg"},
-            timeout=60,
+            params={"start": start, "stop": stop, "agg": "hour", "aggfunc": "avg"},
+            timeout=180,
         )
         r.raise_for_status()
         data = r.json()
         if not data.get("x"):
-            return pd.DataFrame()
-        df = pd.DataFrame({"GWL": data["y"]}, index=pd.to_datetime(data["x"], utc=True))
-        df.index.name = None
-        return df
+            return pd.Series(dtype=float, name="GWL")
+        s = pd.Series(data["y"], index=pd.to_datetime(data["x"], utc=True), dtype=float,
+                      name="GWL").dropna()
+        s.index = s.index.tz_localize(None)
+        return s.sort_index()
 
     def fetch_locations(
         self,

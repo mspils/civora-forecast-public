@@ -252,6 +252,28 @@ def _build_tasks(
                 continue
 
             target = DATA_DIR / f"forecast_{year}_{variable}.{DATA_FORMAT}"
+            # A running year goes into one file PER MONTH: a new release then
+            # costs one small request instead of re-downloading the whole year
+            # so far. Past years stay yearly -- unless they were started as
+            # monthly files, which are completed as such so the two layouts
+            # never overlap (duplicate issuances break the dataset's
+            # open_mfdataset). A yearly file of the running year, from before
+            # this existed, keeps the old refresh-the-year behaviour.
+            monthly = not target.exists() and (
+                year == today.year
+                or any(DATA_DIR.glob(f"forecast_{year}_??_{variable}.{DATA_FORMAT}")))
+            if monthly:
+                for month in request["month"]:
+                    m_target = DATA_DIR / f"forecast_{year}_{month}_{variable}.{DATA_FORMAT}"
+                    if m_target.exists():
+                        logger.info("SKIP (exists):        %s", m_target.name)
+                        continue
+                    m_request = {**request, "month": [month]}
+                    key = (str(year), variable, (month,))
+                    label = f"Forecast {year}-{month} {variable}"
+                    remote = in_progress.get(key) or successful.get(key)
+                    tasks.append((m_request, m_target, label, remote))
+                continue
             key: _JobKey = (str(year), variable, tuple(sorted(request["month"])))
             label = f"Forecast {year} {variable}"
 
@@ -277,15 +299,25 @@ def _build_tasks(
 # ---------------------------------------------------------------------------
 
 
-def download_forecast(config_path: Path = _DEFAULT_CONFIG) -> None:
-    """Download CDS seasonal forecast files according to *config_path*."""
+def download_forecast(config_path: Path = _DEFAULT_CONFIG, years: list[int] | None = None,
+                      dry_run: bool = False) -> list[str]:
+    """Download CDS seasonal forecast files according to *config_path*.
+
+    *years* overrides the config's list. With *dry_run* nothing is submitted
+    and CDS is not contacted; the labels of the files that would be
+    downloaded are returned either way.
+    """
     cfg = load_config(config_path)
-    years: list[int] = cfg["years"]
+    years = list(years) if years is not None else cfg["years"]
     variables: list[str] = cfg["variables"]
     bbox: dict = cfg["bbox"]
     max_parallel: int = cfg["max_parallel"]
 
     today = datetime.date.today()
+
+    if dry_run:
+        tasks = _build_tasks(years, variables, bbox, {}, {}, today)
+        return [label for _req, _target, label, _remote in tasks]
 
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     client = Client(url=os.getenv("cds_url"), key=os.getenv("cds_key"))
@@ -303,7 +335,7 @@ def download_forecast(config_path: Path = _DEFAULT_CONFIG) -> None:
 
     if not tasks:
         logger.info("Nothing to download.")
-        return
+        return []
 
     logger.info(
         "Downloading %d file(s) with up to %d parallel requests ...",
@@ -335,6 +367,7 @@ def download_forecast(config_path: Path = _DEFAULT_CONFIG) -> None:
 
     if failed:
         logger.warning("%d task(s) failed: %s", len(failed), failed)
+    return [label for _req, _target, label, _remote in tasks]
 
 
 if __name__ == "__main__":

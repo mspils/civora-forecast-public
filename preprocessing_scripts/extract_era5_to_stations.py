@@ -53,30 +53,79 @@ def _rh(t_k: np.ndarray, td_k: np.ndarray) -> np.ndarray:
 # ---------------------------------------------------------------------------
 # Build ERA5 variable -> multi-year DataArray mapping
 # ---------------------------------------------------------------------------
-def load_era5(era5_dir: Path) -> dict[str, xr.DataArray]:
-    """Return {varname: DataArray(valid_time, latitude, longitude)} for each unique variable."""
+def load_era5(era5_dir: Path, *extra_dirs: Path, since=None) -> dict[str, xr.DataArray]:
+    """Return {varname: DataArray(valid_time, latitude, longitude)} for each unique variable.
+
+    Reads yearly ``era5_YYYY_<var>.nc`` (CDS) and monthly
+    ``era5_YYYYMM_<var>.nc`` (e.g. ARCO, ``era5_arco.py``) files from
+    *era5_dir* and any *extra_dirs*. Where files overlap in time, the later
+    one in (yearly, then monthly; each by date) order wins -- a monthly top-up
+    replaces the tail of a year downloaded while it was running. *since*
+    skips the files that end before it (``era5_zarr.sync`` reads only the
+    recent ones).
+    """
+    since = pd.Timestamp(since) if since is not None else None
     groups: dict[str, list[Path]] = defaultdict(list)
-    for p in sorted(era5_dir.glob("era5_*.nc")):
-        vname = re.sub(r"^era5_\d{4}_", "", p.stem)  # 2m_temperature_mean, etc.
-        groups[vname].append(p)
+    for d in (era5_dir, *extra_dirs):
+        for p in sorted(Path(d).glob("era5_*.nc")):
+            m = re.match(r"^era5_(\d{4}|\d{6})_(.+)$", p.stem)
+            if not m:
+                continue
+            stamp = m.group(1)
+            if since is not None and (
+                    (len(stamp) == 4 and int(stamp) < since.year)
+                    or (len(stamp) == 6 and stamp < f"{since:%Y%m}")):
+                continue
+            groups[m.group(2)].append(p)  # 2m_temperature_mean, etc.
+
+    def order(p: Path):
+        stamp = p.stem.split("_")[1]
+        return (len(stamp), stamp)  # yearly (4 digits) before monthly (6)
 
     result: dict[str, xr.DataArray] = {}
     for vname, paths in groups.items():
-        ds = xr.open_mfdataset(sorted(paths), combine="by_coords")
-        var_key = list(ds.data_vars)[0]
-        result[vname] = ds[var_key]
+        ds = xr.open_mfdataset(
+            sorted(paths, key=order), combine="nested", concat_dim="valid_time",
+            data_vars="minimal", coords="minimal", compat="override",
+            preprocess=lambda d: d.drop_vars(["number", "expver"], errors="ignore"),
+        )
+        da = ds[next(iter(ds.data_vars))]
+        result[vname] = da.drop_duplicates("valid_time", keep="last").sortby("valid_time")
     return result
 
 
 # ---------------------------------------------------------------------------
 # Sample a DataArray at one lon/lat (nearest neighbour) -> daily DataFrame
 # ---------------------------------------------------------------------------
-def sample_at_point(da: xr.DataArray, lon: float, lat: float, col: str) -> pd.DataFrame:
+def sample_at_point(da: xr.DataArray, lon: float, lat: float, col: str,
+                    start=None) -> pd.DataFrame:
+    """*start* (optional) limits the read to days from then on -- with the
+    lazily opened multi-year files that skips reading the older years."""
     ts = da.sel(longitude=lon, latitude=lat, method="nearest")
+    if start is not None:
+        ts = ts.sel(valid_time=slice(pd.Timestamp(start), None))
     df = ts.to_series().rename(col)
     df.index = pd.to_datetime(df.index).normalize()   # strip time-of-day / tz
     df.index.name = "date"
     return df.to_frame()
+
+
+def era5_frame(era5: dict[str, xr.DataArray], lon: float, lat: float,
+               start=None) -> pd.DataFrame:
+    """Every ERA5 variable at the grid point nearest (lon, lat), daily, plus
+    mean relative humidity derived from mean t2m and d2m. Dew-point columns
+    are only inputs to the humidity and are left out. *start* limits the read
+    to days from then on."""
+    frames = [sample_at_point(da, lon, lat, vname, start) for vname, da in era5.items()
+              if not re.match(r"2m_dewpoint_temperature_", vname)]
+    t_mean, td_mean = "2m_temperature_mean", "2m_dewpoint_temperature_mean"
+    if t_mean in era5 and td_mean in era5:
+        combined = sample_at_point(era5[t_mean], lon, lat, "t", start).join(
+            sample_at_point(era5[td_mean], lon, lat, "td", start), how="inner")
+        frames.append(pd.Series(_rh(combined["t"].values, combined["td"].values),
+                                index=combined.index,
+                                name="relative_humidity_mean").to_frame())
+    return frames[0].join(frames[1:], how="outer") if len(frames) > 1 else frames[0]
 
 
 # ---------------------------------------------------------------------------
@@ -151,12 +200,6 @@ def main(args=None):
     era5 = load_era5(ERA5_DIR)
     print(f"  {len(era5)} variable types loaded: {sorted(era5)}")
 
-    # Variables to exclude from output (used only to derive RH)
-    DEWPOINT_VARS = {v for v in era5 if re.match(r"2m_dewpoint_temperature_", v)}
-    # Only compute mean RH; skip max/min dew-point entirely
-    T_MEAN  = "2m_temperature_mean"
-    TD_MEAN = "2m_dewpoint_temperature_mean"
-
     n_written = n_short = n_missing = n_kept_with_nan = 0
 
     for _, row in df_locs.iterrows():
@@ -200,29 +243,8 @@ def main(args=None):
                 continue
             n_kept_with_nan += 1
 
-        # Sample ERA5 variables, skipping all dew-point columns
-        era5_frames: list[pd.DataFrame] = []
-        for vname, da in era5.items():
-            if vname in DEWPOINT_VARS:
-                continue
-            era5_frames.append(sample_at_point(da, lon, lat, vname))
-
-        # Mean relative humidity from mean t2m and d2m
-        if T_MEAN in era5 and TD_MEAN in era5:
-            t_df  = sample_at_point(era5[T_MEAN],  lon, lat, "t")
-            td_df = sample_at_point(era5[TD_MEAN], lon, lat, "td")
-            combined = t_df.join(td_df, how="inner")
-            rh_series = pd.Series(
-                _rh(combined["t"].values, combined["td"].values),
-                index=combined.index,
-                name="relative_humidity_mean",
-            )
-            era5_frames.append(rh_series.to_frame())
-
-        era5_df = era5_frames[0].join(era5_frames[1:], how="outer") if len(era5_frames) > 1 else era5_frames[0]
-
         # Left-join ERA5 onto the existing dynamic data
-        out = df_dyn.join(era5_df, how="left")
+        out = df_dyn.join(era5_frame(era5, lon, lat), how="left")
 
         out.to_csv(dyn_path)
         n_written += 1

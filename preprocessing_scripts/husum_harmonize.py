@@ -82,6 +82,8 @@ from denmark_static_features import (
     add_corine_features,
     add_hysog_feature,
 )
+from era5_zarr import ZARR_PATH as ERA5_ZARR
+from era5_zarr import open_era5
 from extract_era5_to_stations import _rh, load_era5, sample_at_point
 
 from dataset import COLS_CAT, COLS_REAL, INCORRECT_COLS
@@ -433,8 +435,16 @@ def era5_at(lon: float, lat: float) -> pd.DataFrame:
     """
     global _ERA5_VARS
     if _ERA5_VARS is None:
-        print(f"Loading ERA5 files from {ERA5_DIR} ...")
-        _ERA5_VARS = load_era5(ERA5_DIR)
+        # The Zarr store (era5_zarr.py; yearly CDS + monthly ARCO files, kept
+        # current by the civica_forecasting service) opens in ~0.03 s instead
+        # of ~2.5 s for the netcdf files, and reaches ~1 week before today.
+        # Same values where both have data. Falls back to the netcdf files.
+        if ERA5_ZARR.exists():
+            print(f"Loading ERA5 from {ERA5_ZARR} ...")
+            _ERA5_VARS = open_era5(ERA5_ZARR)
+        else:
+            print(f"Loading ERA5 files from {ERA5_DIR} ...")
+            _ERA5_VARS = load_era5(ERA5_DIR)
         print(f"  {len(_ERA5_VARS)} variable types loaded")
     era5 = _ERA5_VARS
 

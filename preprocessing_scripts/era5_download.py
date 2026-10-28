@@ -205,10 +205,33 @@ def _submit_and_download(
     logger.info("Submitting %s", label)
     remote = client.submit(ERA5_DAILY_COLLECTION, request)
     logger.info("Job %s submitted (%s)", remote.request_id, label)
-    remote.download(str(target))
+    # Via a temporary file: a refresh replaces an existing, still-usable file,
+    # which must survive a failed download.
+    partial = target.with_name(target.name + ".part")
+    remote.download(str(partial))
+    os.replace(partial, target)
     logger.info("Saved: %s", target.name)
     _delete_job(remote, label)
     return target
+
+
+# ERA5 is published with roughly five days of latency.
+ERA5_LAG_DAYS = 6
+
+
+def _is_stale(target: Path, year: int, today: pd.Timestamp) -> bool:
+    """True if *target* stops before the data CDS can serve for *year* now.
+
+    A year downloaded while it was running holds only the days published at
+    the time; nothing ever tops it up, so recent weeks stay missing for good.
+    """
+    expected_end = min(pd.Timestamp(year=year, month=12, day=31),
+                       today.normalize() - pd.Timedelta(days=ERA5_LAG_DAYS))
+    if expected_end.year < year:
+        return False
+    with xr.open_dataset(target) as ds:
+        last = pd.Timestamp(ds["valid_time"].values.max()).normalize()
+    return last < expected_end
 
 
 def _build_tasks(
@@ -224,14 +247,22 @@ def _build_tasks(
     ``_download_ready`` waits for completion).  Jobs that are already successful
     are downloaded immediately.  Only missing jobs with no existing CDS request
     are submitted as new jobs.
+
+    An existing file that stops short of what CDS now serves (see
+    :func:`_is_stale`) is always resubmitted: an old successful job for the
+    same key holds the same short data.
     """
+    today = pd.Timestamp.now()
     tasks: list[tuple[dict, Path, str, Any]] = []
     for year in years:
         for variable, statistic, suffix in _DOWNLOAD_SPECS:
             target = data_dir / f"era5_{year}_{variable}_{suffix}.nc"
             key: _JobKey = (str(year), variable, statistic)
             label = f"ERA5 {year} {variable} {suffix}"
-            if target.exists():
+            if target.exists() and _is_stale(target, year, today):
+                logger.info("STALE (re-download):  %s", target.name)
+                tasks.append((build_request(year, bbox, variable, statistic), target, label, None))
+            elif target.exists():
                 logger.info("SKIP (exists):        %s", target.name)
             elif key in in_progress:
                 logger.info("ATTACH (in progress): year=%s, variable=%s, stat=%s", *key)
@@ -330,13 +361,23 @@ def extract_era5_point(ds_daily: xr.Dataset, lon: float, lat: float) -> pd.DataF
 # ---------------------------------------------------------------------------
 
 
-def download_era5(config_path: Path = _DEFAULT_CONFIG) -> None:
-    """Download ERA5 files according to *config_path*."""
+def download_era5(config_path: Path = _DEFAULT_CONFIG, years: list[int] | None = None,
+                  dry_run: bool = False) -> list[str]:
+    """Download ERA5 files according to *config_path*.
+
+    *years* overrides the config's list. With *dry_run* nothing is submitted
+    and CDS is not contacted; the labels of the files that would be
+    downloaded are returned either way.
+    """
     cfg = load_config(config_path)
     data_dir = Path(cfg["data_dir"])
     bbox: dict = cfg["bbox"]
-    years: list[int] = cfg["years"]
+    years = list(years) if years is not None else cfg["years"]
     max_parallel: int = cfg.get("max_parallel", 3)
+
+    if dry_run:
+        tasks = _build_tasks(years, data_dir, bbox, {}, {})
+        return [label for _req, _target, label, _remote in tasks]
 
     data_dir.mkdir(parents=True, exist_ok=True)
     client = Client(url=os.getenv("cds_url"), key=os.getenv("cds_key"))
@@ -353,7 +394,7 @@ def download_era5(config_path: Path = _DEFAULT_CONFIG) -> None:
     tasks = _build_tasks(years, data_dir, bbox, in_progress, successful)
     if not tasks:
         logger.info("Nothing to download.")
-        return
+        return []
 
     logger.info(
         "Downloading %d file(s) with up to %d parallel requests ...",
@@ -381,6 +422,7 @@ def download_era5(config_path: Path = _DEFAULT_CONFIG) -> None:
 
     if failed:
         logger.warning("%d task(s) failed: %s", len(failed), failed)
+    return [label for _req, _target, label, _remote in tasks]
 
 
 if __name__ == "__main__":
