@@ -72,13 +72,8 @@ CONTAMINATION = 0.001  # IsolationForest / LOF expected outlier fraction
 INTERACTIVE = True
 AUTO_REMOVE = True     # only used when INTERACTIVE is False
 
-# === FIGURE FOLDERS ===================================================
 fig_outlier_path = base_dir / "figures" / "outlier"
 fig_no_outlier_path = base_dir / "figures" / "no_outlier"
-fig_outlier_path.mkdir(parents=True, exist_ok=True)
-fig_no_outlier_path.mkdir(parents=True, exist_ok=True)
-if not INTERACTIVE:
-    matplotlib.use("Agg")  # no display needed when we only save figures
 
 
 # === LOAD DATA ========================================================
@@ -107,10 +102,6 @@ def load_gwl_wide(dyn_dir: Path, pattern: str, target: str, resample=None):
         paths[ts_id] = f
     wide = pd.DataFrame(series).sort_index()
     return wide, paths
-
-
-df, well_paths = load_gwl_wide(dyn_dir, file_pattern, target, RESAMPLE)
-print(f"Wide GWL frame: {df.shape[0]} dates x {df.shape[1]} wells")
 
 
 # === DETECTION FUNCTIONS ==============================================
@@ -172,157 +163,173 @@ def detect_seasonal_decompose(df, threshold=4, period=PERIOD):
     return outliers
 
 
-# === RUN DETECTION ====================================================
-print("Running outlier detection (5 methods)...")
-outliers_if = detect_isolation_forest(df)
-outliers_lof = detect_lof(df)
-outliers_zlong = detect_zscore(df, window=WIN_LONG, threshold=3)
-outliers_zshort = detect_zscore(df, window=WIN_SHORT, threshold=2.65)
-outliers_sdc = detect_seasonal_decompose(df)
+def main():
+    # === FIGURE FOLDERS ===================================================
+    fig_outlier_path.mkdir(parents=True, exist_ok=True)
+    fig_no_outlier_path.mkdir(parents=True, exist_ok=True)
+    if not INTERACTIVE:
+        matplotlib.use("Agg")  # no display needed when we only save figures
 
 
-# === COMBINE + WRITE CLEANED PER-WELL FILES ===========================
-out_dir.mkdir(parents=True, exist_ok=True)
+    df, well_paths = load_gwl_wide(dyn_dir, file_pattern, target, RESAMPLE)
+    print(f"Wide GWL frame: {df.shape[0]} dates x {df.shape[1]} wells")
 
-# Seed from existing logs so a re-run resumes where it left off.
-removed_records = (
-    pd.read_csv(removed_log, parse_dates=["date"]).to_dict("records")
-    if removed_log.exists() else []
-)
-review_records = []
-existing_review = {}
-if INTERACTIVE:
-    _review_path = out_dir / "review_answers.csv"
-    if _review_path.exists():
-        _rdf = pd.read_csv(_review_path)
-        existing_review = _rdf.set_index("ts_id")[["n_outliers_detected", "answer"]].to_dict("index")
-        print(f"Resuming: {len(existing_review)} wells already reviewed, skipping those.")
 
-n_wells_with_outliers = 0
-n_wells_cleaned = 0
+    # === RUN DETECTION ====================================================
+    print("Running outlier detection (5 methods)...")
+    outliers_if = detect_isolation_forest(df)
+    outliers_lof = detect_lof(df)
+    outliers_zlong = detect_zscore(df, window=WIN_LONG, threshold=3)
+    outliers_zshort = detect_zscore(df, window=WIN_SHORT, threshold=2.65)
+    outliers_sdc = detect_seasonal_decompose(df)
 
-for col in df.columns:
-    combined = (
-        outliers_if[col].astype(int)
-        + outliers_lof[col].astype(int)
-        + outliers_zlong[col].astype(int)
-        + outliers_zshort[col].astype(int)
-        + outliers_sdc[col].astype(int)
+
+    # === COMBINE + WRITE CLEANED PER-WELL FILES ===========================
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    # Seed from existing logs so a re-run resumes where it left off.
+    removed_records = (
+        pd.read_csv(removed_log, parse_dates=["date"]).to_dict("records")
+        if removed_log.exists() else []
     )
-    significant = combined >= VOTE_THRESHOLD
-    # Only consider positions where the well actually has a value.
-    significant &= df[col].notna()
-    if not significant.any():
-        continue
-
-    n_wells_with_outliers += 1
-    outlier_dates = df.index[significant]
-
-    # Skip wells already reviewed in a previous run (log entry + figure both present).
-    if col in existing_review and (
-        (fig_outlier_path / f"{col}_outliers.png").exists()
-        or (fig_no_outlier_path / f"{col}_outliers.png").exists()
-    ):
-        stored = existing_review[col]
-        review_records.append({
-            "ts_id": col,
-            "n_outliers_detected": stored["n_outliers_detected"],
-            "answer": stored["answer"],
-        })
-        if stored["answer"] in ("y", "m"):
-            n_wells_cleaned += 1
-        continue
-
-    # Decide whether to remove.
+    review_records = []
+    existing_review = {}
     if INTERACTIVE:
-        fig, ax = plt.subplots(figsize=(7, 4))
-        ax.plot(df.index, df[col], label="Original", linewidth=1)
-        ax.scatter(outlier_dates, df[col][significant], color="red",
-                   label="Outliers", zorder=5)
-        ax.set_title(
-            f"{col} — {int(significant.sum())} outliers  |  y = remove  m = remove (more missed)  n = skip"
+        _review_path = out_dir / "review_answers.csv"
+        if _review_path.exists():
+            _rdf = pd.read_csv(_review_path)
+            existing_review = _rdf.set_index("ts_id")[["n_outliers_detected", "answer"]].to_dict("index")
+            print(f"Resuming: {len(existing_review)} wells already reviewed, skipping those.")
+
+    n_wells_with_outliers = 0
+    n_wells_cleaned = 0
+
+    for col in df.columns:
+        combined = (
+            outliers_if[col].astype(int)
+            + outliers_lof[col].astype(int)
+            + outliers_zlong[col].astype(int)
+            + outliers_zshort[col].astype(int)
+            + outliers_sdc[col].astype(int)
         )
-        ax.legend()
-        fig.tight_layout()
+        significant = combined >= VOTE_THRESHOLD
+        # Only consider positions where the well actually has a value.
+        significant &= df[col].notna()
+        if not significant.any():
+            continue
 
-        answer = []
+        n_wells_with_outliers += 1
+        outlier_dates = df.index[significant]
 
-        def on_key(event, _answer=answer, _fig=fig):
-            if event.key in ("y", "m", "n"):
-                _answer.append(event.key)
-                plt.close(_fig)
+        # Skip wells already reviewed in a previous run (log entry + figure both present).
+        if col in existing_review and (
+            (fig_outlier_path / f"{col}_outliers.png").exists()
+            or (fig_no_outlier_path / f"{col}_outliers.png").exists()
+        ):
+            stored = existing_review[col]
+            review_records.append({
+                "ts_id": col,
+                "n_outliers_detected": stored["n_outliers_detected"],
+                "answer": stored["answer"],
+            })
+            if stored["answer"] in ("y", "m"):
+                n_wells_cleaned += 1
+            continue
 
-        fig.canvas.mpl_connect("key_press_event", on_key)
-        plt.show()  # blocks until the figure is closed
-        key = answer[0] if answer else "n"
-        remove = key in ("y", "m")
-        review_records.append({
-            "ts_id": col,
-            "n_outliers_detected": int(significant.sum()),
-            "answer": key,            # y = ok, m = more missed, n = skipped
-        })
-    else:
-        remove = AUTO_REMOVE
+        # Decide whether to remove.
+        if INTERACTIVE:
+            fig, ax = plt.subplots(figsize=(7, 4))
+            ax.plot(df.index, df[col], label="Original", linewidth=1)
+            ax.scatter(outlier_dates, df[col][significant], color="red",
+                       label="Outliers", zorder=5)
+            ax.set_title(
+                f"{col} — {int(significant.sum())} outliers  |  y = remove  m = remove (more missed)  n = skip"
+            )
+            ax.legend()
+            fig.tight_layout()
 
-    # Save a static figure (outlier folder if removed, else no_outlier).
-    save_dir = fig_outlier_path if remove else fig_no_outlier_path
-    plt.figure(figsize=(7, 4))
-    plt.plot(df.index, df[col], label="Original", linewidth=1)
-    plt.scatter(outlier_dates, df[col][significant], color="red",
-                label="Outliers", zorder=5)
-    plt.title(f"Outliers in {col}")
-    plt.legend()
-    plt.tight_layout()
-    plt.savefig(save_dir / f"{col}_outliers.png")
-    plt.close()
+            answer = []
 
-    if not remove:
-        continue
+            def on_key(event, _answer=answer, _fig=fig):
+                if event.key in ("y", "m", "n"):
+                    _answer.append(event.key)
+                    plt.close(_fig)
 
-    # Log removed points (at detection resolution).
-    for d in outlier_dates:
-        removed_records.append({"ts_id": col, "date": d, "value": df.at[d, col]})
+            fig.canvas.mpl_connect("key_press_event", on_key)
+            plt.show()  # blocks until the figure is closed
+            key = answer[0] if answer else "n"
+            remove = key in ("y", "m")
+            review_records.append({
+                "ts_id": col,
+                "n_outliers_detected": int(significant.sum()),
+                "answer": key,            # y = ok, m = more missed, n = skipped
+            })
+        else:
+            remove = AUTO_REMOVE
 
-    # Rewrite the well's file with flagged GWL set to NaN. We match on the
-    # date so this works whether detection ran daily or on a weekly resample
-    # (a flagged weekly bin removes every original row in that week).
-    src = well_paths[col]
-    well = pd.read_csv(src, parse_dates=["date"])
-    if RESAMPLE is None:
-        mask = well["date"].isin(set(outlier_dates))
-    else:
-        rule = "W-MON" if str(RESAMPLE).upper() == "W" else RESAMPLE
-        flagged_bins = set(outlier_dates)
-        mask = well["date"].dt.to_period(rule[0]).dt.start_time.isin(
-            {pd.Timestamp(d) for d in flagged_bins}
-        )
-    well.loc[mask, target] = np.nan
-    well.to_csv(out_dir / src.name, index=False)
-    n_wells_cleaned += 1
+        # Save a static figure (outlier folder if removed, else no_outlier).
+        save_dir = fig_outlier_path if remove else fig_no_outlier_path
+        plt.figure(figsize=(7, 4))
+        plt.plot(df.index, df[col], label="Original", linewidth=1)
+        plt.scatter(outlier_dates, df[col][significant], color="red",
+                    label="Outliers", zorder=5)
+        plt.title(f"Outliers in {col}")
+        plt.legend()
+        plt.tight_layout()
+        plt.savefig(save_dir / f"{col}_outliers.png")
+        plt.close()
 
-# Copy through the untouched well files so out_dir is a complete dataset,
-# not just the modified subset (comment out if you only want the diffs).
-for ts_id, src in well_paths.items():
-    dest = out_dir / src.name
-    if not dest.exists():
-        shutil.copy2(src, dest)
+        if not remove:
+            continue
 
-# === SAVE AUDIT LOG ===================================================
-if removed_records:
-    log_df = pd.DataFrame(removed_records).sort_values(["ts_id", "date"])
-    log_df.to_csv(removed_log, index=False)
+        # Log removed points (at detection resolution).
+        for d in outlier_dates:
+            removed_records.append({"ts_id": col, "date": d, "value": df.at[d, col]})
 
-if review_records:
-    review_log = out_dir / "review_answers.csv"
-    review_df = pd.DataFrame(review_records)
-    review_df.to_csv(review_log, index=False)
-    n_more = (review_df["answer"] == "m").sum()
-    print(f"Review log:    {review_log}  ({n_more} wells flagged as 'more outliers missed')")
+        # Rewrite the well's file with flagged GWL set to NaN. We match on the
+        # date so this works whether detection ran daily or on a weekly resample
+        # (a flagged weekly bin removes every original row in that week).
+        src = well_paths[col]
+        well = pd.read_csv(src, parse_dates=["date"])
+        if RESAMPLE is None:
+            mask = well["date"].isin(set(outlier_dates))
+        else:
+            rule = "W-MON" if str(RESAMPLE).upper() == "W" else RESAMPLE
+            flagged_bins = set(outlier_dates)
+            mask = well["date"].dt.to_period(rule[0]).dt.start_time.isin(
+                {pd.Timestamp(d) for d in flagged_bins}
+            )
+        well.loc[mask, target] = np.nan
+        well.to_csv(out_dir / src.name, index=False)
+        n_wells_cleaned += 1
 
-print(
-    f"\nDone. {n_wells_with_outliers} wells had outliers; "
-    f"{n_wells_cleaned} cleaned ({len(removed_records)} points removed)."
-)
-print(f"Cleaned files: {out_dir}")
-if removed_records:
-    print(f"Removal log:   {removed_log}")
+    # Copy through the untouched well files so out_dir is a complete dataset,
+    # not just the modified subset (comment out if you only want the diffs).
+    for ts_id, src in well_paths.items():
+        dest = out_dir / src.name
+        if not dest.exists():
+            shutil.copy2(src, dest)
+
+    # === SAVE AUDIT LOG ===================================================
+    if removed_records:
+        log_df = pd.DataFrame(removed_records).sort_values(["ts_id", "date"])
+        log_df.to_csv(removed_log, index=False)
+
+    if review_records:
+        review_log = out_dir / "review_answers.csv"
+        review_df = pd.DataFrame(review_records)
+        review_df.to_csv(review_log, index=False)
+        n_more = (review_df["answer"] == "m").sum()
+        print(f"Review log:    {review_log}  ({n_more} wells flagged as 'more outliers missed')")
+
+    print(
+        f"\nDone. {n_wells_with_outliers} wells had outliers; "
+        f"{n_wells_cleaned} cleaned ({len(removed_records)} points removed)."
+    )
+    print(f"Cleaned files: {out_dir}")
+    if removed_records:
+        print(f"Removal log:   {removed_log}")
+
+
+if __name__ == "__main__":
+    main()
