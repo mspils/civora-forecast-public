@@ -14,7 +14,7 @@ concurrently.
 import them without duplicating logic.
 
 Usage:
-    python era5_download.py [era5_config.yaml]
+    python -m gwl_data.era5_download [config.yaml]
 """
 
 import argparse
@@ -35,7 +35,7 @@ load_dotenv(".env")
 
 logger = logging.getLogger(__name__)
 
-_DEFAULT_CONFIG = Path(__file__).parent.parent / "configs" / "era5_config.yaml"
+_DEFAULT_CONFIG = Path(__file__).parent / "configs" / "era5.yaml"
 
 # ---------------------------------------------------------------------------
 # Variable lists and statistic mapping
@@ -103,7 +103,7 @@ def parse_args() -> argparse.Namespace:
         nargs="?",
         type=Path,
         default=_DEFAULT_CONFIG,
-        help="Path to era5_config.yaml",
+        help="Path to the download config (default: gwl_data/configs/era5.yaml)",
     )
     return parser.parse_args()
 

@@ -52,6 +52,7 @@ import pandas as pd
 import torch
 from forecastlib.data_provider.data_module import CustomDataModule
 from forecastlib.utils.tools import load_model_settings
+from gwl_data import paths
 from tqdm import tqdm
 
 from dataset import (
@@ -149,7 +150,7 @@ def resolve_holdout_wells(args):
         fraction=frac, seed=seed,
         static_id_col=kw.get("static_id_col", "ts_id"),
         id_prefix=kw.get("id_prefix", "DK_"),
-        root_path=getattr(args, "root_path", "dataset/denmark_data"),
+        root_path=getattr(args, "root_path", str(paths.DK_ROOT)),
     )
 
 
@@ -356,7 +357,7 @@ def predict_dense(model, dataset, batch_size=None, num_workers=0, wells=None):
 # ---------------------------------------------------------------------------
 # Zero-shot GER -> Husum
 # ---------------------------------------------------------------------------
-def husum_wells(hus_root="dataset/groundwater/husum", hus_data="dynamic"):
+def husum_wells(hus_root=str(paths.HUS_ROOT), hus_data="dynamic"):
     """All Husum ts_ids that have a dynamic CSV (HUS_<id>)."""
     return sorted(p.stem for p in (Path(hus_root) / hus_data).glob("HUS_*.csv"))
 
@@ -400,7 +401,7 @@ def _check_husum_compat(dm_args, hus_root, ger_root=None):
         )
 
     if ger_root is None:
-        ger_root = getattr(dm_args, "root_path", "dataset/GEMS-GER_data")
+        ger_root = getattr(dm_args, "root_path", str(paths.GER_ROOT))
     # Which static file to read follows the source root, so a DK reference is
     # read with the DK filename rather than the GER one.
     ref_kw = _DK_KW if "denmark" in str(ger_root) else _GER_KW
@@ -420,7 +421,7 @@ def _check_husum_compat(dm_args, hus_root, ger_root=None):
 
 
 def build_husum_eval_set(run_dir, device=None, full_series=False,
-                         hus_root="dataset/groundwater/husum", hus_data="dynamic",
+                         hus_root=str(paths.HUS_ROOT), hus_data="dynamic",
                          dense=False):
     """Real-ECMWF-forecast test set for zero-shot evaluation of a GER- or
     combined(DK+GER)-trained run on the Husum wells.
@@ -474,7 +475,7 @@ def build_husum_eval_set(run_dir, device=None, full_series=False,
         # was harmonized ONTO the DK/ERA5 schema, so this is the closest of the
         # three pairings, not a stretch -- it simply had no class until now.
         ger_root = getattr(dm_args, "gems_dk_root", None) or getattr(
-            dm_args, "root_path", "dataset/denmark_data")
+            dm_args, "root_path", str(paths.DK_ROOT))
         dm_args.gems_dk_root = ger_root
         dm_args.gems_dk_data = getattr(dm_args, "data_path", "dynamic")
         dm_args.data = (DATASET_MODES["dk_hus"] if dense
@@ -482,12 +483,12 @@ def build_husum_eval_set(run_dir, device=None, full_series=False,
     elif is_combined:
         # combined runs already carry gems_dk_root / gems_ger_root (or their
         # defaults); the GER static path for the compat check comes from there.
-        ger_root = getattr(dm_args, "gems_ger_root", "dataset/GEMS-GER_data")
+        ger_root = getattr(dm_args, "gems_ger_root", str(paths.GER_ROOT))
         dm_args.data = (DATASET_MODES["combined_hus"] if dense
                         else _Dataset_GEMS_DK_GER_HUS_Forecast)
     else:
         # single-source GER run: its root_path doubles as the GER source root.
-        ger_root = getattr(dm_args, "root_path", "dataset/GEMS-GER_data")
+        ger_root = getattr(dm_args, "root_path", str(paths.GER_ROOT))
         dm_args.gems_ger_root = ger_root
         dm_args.gems_ger_data = getattr(dm_args, "data_path", "dynamic")
         dm_args.data = (DATASET_MODES["ger_hus"] if dense
@@ -514,7 +515,7 @@ def build_husum_eval_set(run_dir, device=None, full_series=False,
 # ---------------------------------------------------------------------------
 # GER -> DK: the Danish test set for the 3-way GER / GER+DK / DK comparison
 # ---------------------------------------------------------------------------
-def dk_wells(dk_root="dataset/denmark_data", dk_data="dynamic"):
+def dk_wells(dk_root=str(paths.DK_ROOT), dk_data="dynamic"):
     """All DK ts_ids that have a dynamic CSV (DK_<id>)."""
     return sorted(p.stem for p in (Path(dk_root) / dk_data).glob("DK_*.csv"))
 
@@ -527,8 +528,8 @@ def _dk_static_by_ts_id(dk_root):
     return df.set_index(ids)
 
 
-def dk_clc_compatible(dk_root="dataset/denmark_data",
-                      ger_root="dataset/GEMS-GER_data", ref_kw=None):
+def dk_clc_compatible(dk_root=str(paths.DK_ROOT),
+                      ger_root=str(paths.GER_ROOT), ref_kw=None):
     """DK ts_ids whose categorical statics only use values GER also has.
 
     Denmark's CORINE land cover carries classes that never occur around the
@@ -559,8 +560,8 @@ def dk_clc_compatible(dk_root="dataset/denmark_data",
     return sorted(dk.index[ok])
 
 
-def dk_eval_targets(dm_args, dk_root="dataset/denmark_data", dk_data="dynamic",
-                    ger_root="dataset/GEMS-GER_data"):
+def dk_eval_targets(dm_args, dk_root=str(paths.DK_ROOT), dk_data="dynamic",
+                    ger_root=str(paths.GER_ROOT)):
     """The DK wells all three arms must be scored on.
 
     ``sample_holdout`` draws the SAME Danish wells in ``dk`` and ``combined``
@@ -632,7 +633,7 @@ def _reuse_training_statics(dm_args, foreign_prefix):
 
 
 def build_dk_eval_set(run_dir, device=None, full_series=False,
-                      dk_root="dataset/denmark_data", dk_data="dynamic",
+                      dk_root=str(paths.DK_ROOT), dk_data="dynamic",
                       dense=False):
     """Danish forecast test set for zero-shot GER -> DK, or the run's own set.
 
@@ -686,7 +687,7 @@ def build_dk_eval_set(run_dir, device=None, full_series=False,
         # wells, and Denmark's CORINE classes mostly are not among them, so the
         # same subset rule that protects GER -> DK here removes most of the
         # country. What survives is reported, not silently scored.
-        hus_root = getattr(dm_args, "root_path", "dataset/groundwater/husum")
+        hus_root = getattr(dm_args, "root_path", str(paths.HUS_ROOT))
         hus_cols = getattr(dm_args, "dynamic_cols_hus", None) or getattr(
             dm_args, "dynamic_cols", None)
         dm_args.gems_hus_root = hus_root
@@ -719,7 +720,7 @@ def build_dk_eval_set(run_dir, device=None, full_series=False,
             f"--dk expects a GER-, HUS- or DK-trained run, got data={name!r}."
         )
 
-    ger_root = getattr(dm_args, "root_path", "dataset/GEMS-GER_data")
+    ger_root = getattr(dm_args, "root_path", str(paths.GER_ROOT))
     dm_args.dynamic_cols_dk = _check_dk_compat(dm_args)
     dm_args.gems_ger_root = ger_root
     dm_args.gems_ger_data = getattr(dm_args, "data_path", "dynamic")
@@ -1119,9 +1120,9 @@ def main():
                         "forecast set with every HUS_* well held out and "
                         "evaluate on the Husum wells (requires a GER-trained "
                         "run with an explicit dynamic_cols_ger).")
-    p.add_argument("--husum-root", default="dataset/groundwater/husum",
+    p.add_argument("--husum-root", default=str(paths.HUS_ROOT),
                    help="Root of the harmonized Husum source (default: "
-                        "dataset/groundwater/husum).")
+                        "<data>/groundwater/husum).")
     p.add_argument("--dk", action="store_true",
                    help="Evaluate on the Danish holdout wells, for the 3-way "
                         "GER / GER+DK / DK comparison. A GER-trained run is "
@@ -1131,8 +1132,8 @@ def main():
                         "own test set. Target wells default to the ones "
                         "sample_holdout draws, which are identical across dk "
                         "and combined mode.")
-    p.add_argument("--dk-root", default="dataset/denmark_data",
-                   help="Root of the DK source (default: dataset/denmark_data).")
+    p.add_argument("--dk-root", default=str(paths.DK_ROOT),
+                   help="Root of the DK source (default: <data>/denmark_data).")
     p.add_argument("--dense", action="store_true",
                    help="Score EVERY window in the test split, not only the "
                         "~monthly ECMWF issuances: one origin per row. Only "

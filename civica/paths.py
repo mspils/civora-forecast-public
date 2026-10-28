@@ -8,12 +8,14 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from gwl_data import paths as _shared
+
 # Repo root: this file is <root>/civica/paths.py.
 ROOT = Path(__file__).resolve().parent.parent
 
 # --- inputs (read-only) ----------------------------------------------------
-DK_DIR = ROOT / "dataset" / "denmark_data"
-GER_DIR = ROOT / "dataset" / "GEMS-GER_data"
+DK_DIR = _shared.DK_ROOT
+GER_DIR = _shared.GER_ROOT
 
 #: Raw observed DK groundwater, one CSV per ts_id. Deliberately NOT ``dynamic/``
 #: or ``dynamic_all/``: those are reindexed onto a daily grid with <=21 d linear
@@ -22,19 +24,17 @@ DK_GWL_DIR = DK_DIR / "dynamic_groundwater"
 #: Interpolated DK series bundled with ERA5 meteo. Used only to cross-check the
 #: ERA5 backend (the meteo columns are sampled from the same grid), never for GWL.
 DK_DYNAMIC_ALL_DIR = DK_DIR / "dynamic_all"
-DK_LOCATIONS_CSV = DK_DIR / "static" / "watsonc_locations.csv"
-DK_STATIC_CSV = DK_DIR / "static" / "static_features_dk.csv"
-DK_ERA5_DIR = DK_DIR / "era5_dk"
+DK_LOCATIONS_CSV = _shared.DK_LOCATIONS_CSV
+DK_STATIC_CSV = _shared.DK_STATIC_CSV
+DK_ERA5_DIR = _shared.ERA5_DIR
 
 #: GER series are natively weekly (Monday-anchored) and carry their own meteo.
 GER_GWL_DIR = GER_DIR / "dynamic"
 GER_STATIC_CSV = GER_DIR / "static" / "static_features_MW_1toMW_3207.csv"
 
-STATION_FILTER_DIR = ROOT / "preprocessing_scripts"
-
 # --- outputs ---------------------------------------------------------------
 DATA = DK_DIR / "civica"
-LOGS = ROOT / "logs" / "civica_dist"
+LOGS = _shared.LOGS_ROOT / "civica_dist"
 
 CONFIG_DEFAULT = ROOT / "configs" / "civica" / "distribution.yaml"
 

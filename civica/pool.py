@@ -32,18 +32,15 @@ not an empirical frequency.
 from __future__ import annotations
 
 import json
-import sys
 from datetime import UTC, datetime
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
+from gwl_data.station_filter import allowed_ts_ids
 from tqdm import tqdm
 
 from civica import paths
-
-sys.path.insert(0, str(paths.STATION_FILTER_DIR))
-from station_filter import allowed_ts_ids
 
 #: ``name -> (directory, filename prefix, source, cadence)``.
 POOLS = {

@@ -58,10 +58,11 @@ import yaml
 # us fit_well / holdout_metrics, so the two sources are fitted by identical code.
 import baselines_pastas_husum as bph
 from forecastlib import PastasWrapper
+from gwl_data import paths
 
-GER_ROOT = Path("dataset/GEMS-GER_data")
+GER_ROOT = paths.GER_ROOT
 GER_DYNAMIC = GER_ROOT / "dynamic"
-DEFAULT_LOG_BASE = Path("logs/pastas_ger")
+DEFAULT_LOG_BASE = paths.LOGS_ROOT / "pastas_ger"
 OUT_DIR = Path("poster/results")
 
 # Raw GEMS-GER column names (pre-rename; this script reads the CSVs directly).

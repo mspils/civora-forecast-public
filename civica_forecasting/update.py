@@ -5,7 +5,7 @@
     python -m civica_forecasting.update DK_35163 --dry-run          # show plan only
     python -m civica_forecasting.update DK_35163 --skip-download    # re-join only
 
-Three steps, each reusing the general tooling in ``preprocessing_scripts/``:
+Three steps, each reusing the general tooling in ``gwl_data/``:
 
 1. **GWL** -- the whole daily record of each well from WatsonC
    (``WatsonCAPI.get_gwl_timeseries``), written to ``dynamic_forecast_gwl/``.
@@ -41,22 +41,22 @@ from __future__ import annotations
 import argparse
 import json
 import logging
-from pathlib import Path
 
 import pandas as pd
 
 from civica_forecasting.gapfill import fill_gap, last_full_week_end
-from preprocessing_scripts.era5_arco import MONTHLY_DIR
-from preprocessing_scripts.era5_download import download_era5
-from preprocessing_scripts.extract_era5_to_stations import (
+from gwl_data import paths
+from gwl_data.era5_arco import MONTHLY_DIR
+from gwl_data.era5_download import download_era5
+from gwl_data.extract_era5_to_stations import (
     ERA5_DIR,
     STATIC_CSV,
     era5_frame,
     load_era5,
 )
-from preprocessing_scripts.forecast_download import download_forecast
+from gwl_data.forecast_download import download_forecast
 
-DK_ROOT = Path("dataset/denmark_data")
+DK_ROOT = paths.DK_ROOT
 GWL_OUT = DK_ROOT / "dynamic_forecast_gwl"
 DYN_OUT = DK_ROOT / "dynamic_forecast"
 
@@ -80,12 +80,12 @@ def locations(wells: list[str]) -> pd.DataFrame:
     if missing:
         raise SystemExit(
             f"{missing} have no row in {STATIC_CSV}. Their static features have "
-            "to be computed first (preprocessing_scripts/denmark_static_features.py).")
+            "to be computed first (gwl_data/denmark_static_features.py).")
     return sdf.loc[wells, ["lon", "lat"]]
 
 
 def fetch_gwl(wells: list[str], start: str) -> dict[str, pd.Series]:
-    from preprocessing_scripts.denmark_static_features import WatsonCAPI
+    from gwl_data.denmark_static_features import WatsonCAPI
 
     api = WatsonCAPI()
     stop = (pd.Timestamp.now() + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
@@ -108,7 +108,7 @@ def cds_covered_until() -> pd.Timestamp | None:
     covered at all."""
     import xarray as xr
 
-    from preprocessing_scripts.era5_download import _DOWNLOAD_SPECS
+    from gwl_data.era5_download import _DOWNLOAD_SPECS
 
     years = sorted({int(p.name[5:9]) for p in ERA5_DIR.glob("era5_[0-9][0-9][0-9][0-9]_*.nc")})
     if not years:
@@ -198,7 +198,7 @@ def main(argv=None) -> None:
 
     verb = "to download" if args.dry_run else "downloaded"
     if not args.skip_download and args.era5_source == "arco":
-        from preprocessing_scripts.era5_arco import download_era5_arco
+        from gwl_data.era5_arco import download_era5_arco
 
         covered = cds_covered_until()
         start = (covered + pd.Timedelta(days=1) if covered is not None

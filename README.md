@@ -32,7 +32,7 @@ units/sign (GER mm → ERA5-style meters, etc.) so a single model architecture a
 ## Pipeline overview
 
 ```
-preprocessing_scripts/  →  raw sources → per-source dynamic/static CSVs
+gwl_data (package)      →  raw sources → per-source dynamic/static CSVs
 dataset.py               → Dataset_GEMS family (per-well scaling, windowing, source registry)
 lightning_module.py      → LightningModule_GEMS (Lightning wrapper, fine-tuning, per-member prediction)
 callbacks.py             → GemsGerCallback (per-location metrics, real-forecast comparison)
@@ -41,37 +41,11 @@ main_hyper.py            → Optuna hyperparameter search entrypoint
 transfer_eval.py         → zero-/few-shot evaluation of a trained checkpoint on held-out / new wells
 ```
 
-### `preprocessing_scripts/`
+### Data layer: `packages/gwl-data`
 
-Builds the per-source dynamic/static CSVs consumed by `dataset.py`. Each script is
-mostly standalone:
-
-- **`denmark_static_features.py`** — builds the DK static feature table. Downloads
-  well locations + GWL via a Watson-C API client (`WatsonCAPI`), then enriches each
-  well with DEM-derived terrain features (via SAGA GIS: slope, aspect, curvature, TRI,
-  flow accumulation...), CORINE land cover, groundwater recharge, HYSOG soil, and
-  stream-distance / MOHP features (see `mohp_dk.py`).
-- **`mohp_dk.py`** — computes Macro-scale Overland Height Profile features
-  (`compute_mohp`): distance to nearest stream / watershed divide per Strahler stream
-  order, used as static hydrogeological descriptors.
-- **`era5_download.py`** — downloads ERA5 daily-aggregated reanalysis (temperature,
-  precip, evaporation, soil moisture, runoff, snow, ...) from the Copernicus Climate
-  Data Store for the DK bounding box, one request per (variable, statistic, year).
-- **`extract_era5_to_stations.py`** — samples the downloaded ERA5 grids at each DK
-  well's location (nearest grid point), derives relative humidity, and left-joins the
-  weather series onto each well's GWL series to produce the final `dynamic/DK_*.csv`.
-- **`forecast_download.py`** — downloads real ECMWF seasonal-forecast ensembles (raw
-  GRIB/NetCDF, per variable/year) from CDS; this is the real-forecast weather used at
-  evaluation time (as opposed to the perfect-foresight "shift mode" baseline used for
-  training — see below).
-- **`detect_outliers.py`** — flags GWL outliers per well using five methods
-  (isolation forest, LOF, rolling z-score, seasonal-decompose residuals, ...) combined
-  by a voting threshold; writes cleaned copies with flagged values set to NaN.
-- **`husum_harmonize.py`** — builds the Husum transfer-target dataset: merges GWL
-  (with a logger-data extension) and pumping records, harmonizes them into the DK/GER
-  schema (same dynamic columns, static features sampled from the same rasters, plus
-  DK-convention DTM20 terrain), producing `static/husum_static.csv` and
-  `dynamic/HUS_*.csv` that `dataset.py`'s `_HUS_KW` source bundle can load directly.
+Builds the per-source dynamic/static CSVs consumed by `dataset.py`, and owns
+where the data lives (`gwl_data.paths`). See
+[packages/gwl-data/README.md](packages/gwl-data/README.md).
 
 ### `dataset.py` — `Dataset_GEMS` family
 

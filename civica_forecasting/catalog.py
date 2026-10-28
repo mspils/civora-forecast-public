@@ -27,7 +27,9 @@ from pathlib import Path
 
 import pandas as pd
 
-DK_ROOT = Path("dataset/denmark_data")
+from gwl_data import paths
+
+DK_ROOT = paths.DK_ROOT
 LOCATIONS_CSV = DK_ROOT / "static" / "watsonc_locations.csv"
 STATIC_CSV = DK_ROOT / "static" / "static_features_dk.csv"
 ARCHIVE = DK_ROOT / "dynamic_groundwater"
@@ -71,7 +73,7 @@ def _span(path: Path) -> tuple[str | None, str | None]:
 def well_catalog() -> pd.DataFrame:
     """The candidates, indexed by ts_id ('DK_<id>'). Cached per process: it
     only changes when the metadata files do."""
-    from preprocessing_scripts.station_filter import filter_groundwater_locations
+    from gwl_data.station_filter import filter_groundwater_locations
 
     loc = pd.read_csv(LOCATIONS_CSV, index_col=0)
     gw = filter_groundwater_locations(loc, verbose=False)

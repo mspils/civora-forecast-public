@@ -11,7 +11,7 @@ months).  Up to ``max_parallel`` requests are submitted and downloaded in
 parallel.
 
 Usage:
-    python forecast_download.py [forecast_download_config.yaml]
+    python -m gwl_data.forecast_download [config.yaml]
 """
 
 import argparse
@@ -25,20 +25,22 @@ from typing import Any
 import requests
 import yaml
 from dotenv import load_dotenv
+
+from gwl_data import paths
 from ecmwf.datastores import Client
 
 load_dotenv(".env")
 
 logger = logging.getLogger(__name__)
 
-_DEFAULT_CONFIG = Path(__file__).parent.parent / "configs" / "forecast_download_config.yaml"
+_DEFAULT_CONFIG = Path(__file__).parent / "configs" / "forecast_download.yaml"
 
 
 # ---------------------------------------------------------------------------
 # Fixed download parameters
 # ---------------------------------------------------------------------------
 
-DATA_DIR = Path("dataset/denmark_data/ecmwf_forecast")          # raw download target (NetCDF/GRIB files)
+DATA_DIR = paths.ECMWF_FORECAST_DIR          # raw download target (NetCDF/GRIB files)
 DATA_FORMAT = "netcdf"                       # netcdf or grib
 DATASET = "seasonal-original-single-levels"
 
@@ -62,7 +64,7 @@ def parse_args() -> argparse.Namespace:
         nargs="?",
         type=Path,
         default=_DEFAULT_CONFIG,
-        help="Path to forecast_download_config.yaml",
+        help="Path to the download config (default: gwl_data/configs/forecast_download.yaml)",
     )
     return parser.parse_args()
 

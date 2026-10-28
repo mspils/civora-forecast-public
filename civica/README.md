@@ -174,7 +174,7 @@ series carry ~1.2% hydrologist-reviewed fills, kept and flagged as
 `measured=False` so the share is auditable.
 
 **Only groundwater.** About 40% of the raw Danish pool are surface-water gauges;
-`preprocessing_scripts/station_filter.py` removes them (1360 of 2035 kept).
+`gwl_data/station_filter.py` removes them (1360 of 2035 kept).
 
 **Depth gate.** Median depth to water ≤ 10 m, applied to both sources. Depth
 below terrain is only physical for shallow, plausibly unconfined wells, and the

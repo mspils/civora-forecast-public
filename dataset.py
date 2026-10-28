@@ -24,29 +24,8 @@ from pyproj import Transformer as _Transformer
 
 _Transformer.from_crs("EPSG:3035", "EPSG:4326", always_xy=True)
 
-#in both sets, and look reasonable
-COLS_REAL = ["DTM20_SL", "DTM20_AS", "DTM20_TRI","DTM20_CI",
- 'EU_MOHP_SD_1',
- 'EU_MOHP_SD_2',
- 'EU_MOHP_SD_3',
-  'Elevation',
- 'GWN1000_GR',
-
-]
-
-COLS_CAT = [
-    'CLC_00','CLC_06','CLC_12','CLC_18','CLC_90',
-  'HUEK250_CT',
- 'HUEK250_DC',
- 'HUEK250_GC',
- 'HUEK250_RT',
-   #'PreState',
-  'HYRAUM_MHD',
- 'HYSOG_SG',
-]
-
-#in both sets, but obviously wrong
-INCORRECT_COLS = ["DTM20_GC", "DTM20_PLC", "DTM20_PRC","DTM20_FA","DTM20_MRI"]
+from gwl_data import paths
+from gwl_data.schema import COLS_CAT, COLS_REAL, INCORRECT_COLS  # noqa: E402,F401
 
 
 
@@ -1671,7 +1650,7 @@ class Dataset_GEMS_Combined(Dataset_GEMS):
         Dataset_GEMS_Combined(
             args,
             sources=[
-                dict(root_path="dataset/denmark_data", data_path="dynamic",
+                dict(root_path=str(paths.DK_ROOT), data_path="dynamic",
                      static_filename="static/static_features_dk.csv",
                      static_id_col="ts_id", id_prefix="DK_",
                      file_pattern="DK_*.csv",
@@ -1679,7 +1658,7 @@ class Dataset_GEMS_Combined(Dataset_GEMS):
                      precip_col="total_precipitation_sum",
                      coord_cols=("lon","lat"), coord_crs="EPSG:4326",
                      accumulated_cols=[...], dynamic_cols=[...]),
-                dict(root_path="dataset/GEMS-GER_data", data_path="dynamic",
+                dict(root_path=str(paths.GER_ROOT), data_path="dynamic",
                      static_filename="static/static_features_MW_1toMW_3207.csv",
                      static_id_col="MW_ID", id_prefix="MW_",
                      file_pattern="MW_*.csv",
@@ -1871,7 +1850,7 @@ class _Dataset_GEMS_DK_Forecast(Dataset_GEMS_Forecast):
     """Real-ECMWF-forecast variant pinned to the gems-dk source."""
     def __init__(self, *a, args, **kw):
         kw_dk = {**_DK_KW, **_shared_kwargs(args, "dynamic_cols_dk")}
-        kw_dk["forecast_dir"] = getattr(args, "forecast_dir", "dataset/denmark_data/ecmwf_forecast")
+        kw_dk["forecast_dir"] = getattr(args, "forecast_dir", str(paths.ECMWF_FORECAST_DIR))
         super().__init__(*a, args=args, **{**kw_dk, **kw})
 
 
@@ -1886,7 +1865,7 @@ class _Dataset_GEMS_GER_Forecast_Pure(Dataset_GEMS_Forecast):
     """
     def __init__(self, *a, args, **kw):
         kw_ger = {**_GER_KW, **_shared_kwargs(args, "dynamic_cols_ger")}
-        kw_ger["forecast_dir"] = getattr(args, "forecast_dir", "dataset/denmark_data/ecmwf_forecast")
+        kw_ger["forecast_dir"] = getattr(args, "forecast_dir", str(paths.ECMWF_FORECAST_DIR))
         super().__init__(*a, args=args, **{**kw_ger, **kw})
 
 
@@ -1919,7 +1898,7 @@ class _Dataset_GEMS_HUS_Forecast(Dataset_GEMS_Forecast):
     grid (47.5-57.5N, 5.5-15.5E) covers the Husum wells."""
     def __init__(self, *a, args, **kw):
         kw_hus = {**_HUS_KW, **_shared_kwargs(args, "dynamic_cols_hus")}
-        kw_hus["forecast_dir"] = getattr(args, "forecast_dir", "dataset/denmark_data/ecmwf_forecast")
+        kw_hus["forecast_dir"] = getattr(args, "forecast_dir", str(paths.ECMWF_FORECAST_DIR))
         super().__init__(*a, args=args, **{**kw_hus, **kw})
 
 
@@ -1934,8 +1913,8 @@ def _build_combined_sources(args):
     on yaml; both must give the same final column count so seq_x has a
     uniform width across batches.
     """
-    dk_root = getattr(args, "gems_dk_root", "dataset/denmark_data")
-    ger_root = getattr(args, "gems_ger_root", "dataset/GEMS-GER_data")
+    dk_root = getattr(args, "gems_dk_root", str(paths.DK_ROOT))
+    ger_root = getattr(args, "gems_ger_root", str(paths.GER_ROOT))
     dk_data = getattr(args, "gems_dk_data", "dynamic")
     ger_data = getattr(args, "gems_ger_data", "dynamic")
 
@@ -1987,7 +1966,7 @@ class _Dataset_GEMS_DK_GER_Forecast:
         shared = _shared_combined_kwargs(args)
         if flag == "train":
             return Dataset_GEMS_Combined(args, sources=sources, flag=flag, **{**shared, **kw})
-        forecast_dir = getattr(args, "forecast_dir", "dataset/denmark_data/ecmwf_forecast")
+        forecast_dir = getattr(args, "forecast_dir", str(paths.ECMWF_FORECAST_DIR))
         return Dataset_GEMS_Forecast(
             args, sources=sources, forecast_dir=forecast_dir, flag=flag,
             **{**shared, **kw},
@@ -2008,8 +1987,8 @@ def _build_ger_hus_sources(args):
     counterpart; the guard below still catches stale lists (e.g. saved args
     from older evap_ref checkpoints).
     """
-    ger_root = getattr(args, "gems_ger_root", "dataset/GEMS-GER_data")
-    hus_root = getattr(args, "gems_hus_root", "dataset/groundwater/husum")
+    ger_root = getattr(args, "gems_ger_root", str(paths.GER_ROOT))
+    hus_root = getattr(args, "gems_hus_root", str(paths.HUS_ROOT))
     ger_cols = getattr(args, "dynamic_cols_ger", None)
     hus_cols = getattr(args, "dynamic_cols_hus", None) or ger_cols
 
@@ -2047,8 +2026,8 @@ def _build_dk_hus_sources(args):
     build_husum_eval_set fell through to its GER branch.
     """
     dk_root = getattr(args, "gems_dk_root", None) or getattr(
-        args, "root_path", "dataset/denmark_data")
-    hus_root = getattr(args, "gems_hus_root", "dataset/groundwater/husum")
+        args, "root_path", str(paths.DK_ROOT))
+    hus_root = getattr(args, "gems_hus_root", str(paths.HUS_ROOT))
     dk_cols = (getattr(args, "dynamic_cols_dk", None)
                or getattr(args, "dynamic_cols", None))
     hus_cols = getattr(args, "dynamic_cols_hus", None) or dk_cols
@@ -2096,7 +2075,7 @@ class _Dataset_GEMS_DK_HUS_Forecast:
             return Dataset_GEMS_Combined(args, sources=sources, flag=flag,
                                          **{**shared, **kw})
         forecast_dir = getattr(args, "forecast_dir",
-                               "dataset/denmark_data/ecmwf_forecast")
+                               str(paths.ECMWF_FORECAST_DIR))
         return Dataset_GEMS_Forecast(
             args, sources=sources, forecast_dir=forecast_dir, flag=flag,
             **{**shared, **kw},
@@ -2126,7 +2105,7 @@ class _Dataset_GEMS_GER_HUS_Forecast:
         shared = _shared_combined_kwargs(args)
         if flag == "train":
             return Dataset_GEMS_Combined(args, sources=sources, flag=flag, **{**shared, **kw})
-        forecast_dir = getattr(args, "forecast_dir", "dataset/denmark_data/ecmwf_forecast")
+        forecast_dir = getattr(args, "forecast_dir", str(paths.ECMWF_FORECAST_DIR))
         return Dataset_GEMS_Forecast(
             args, sources=sources, forecast_dir=forecast_dir, flag=flag,
             **{**shared, **kw},
@@ -2151,7 +2130,7 @@ def _build_dk_ger_hus_sources(args):
             )
     sources.append(dict(
         _HUS_KW,
-        root_path=getattr(args, "gems_hus_root", "dataset/groundwater/husum"),
+        root_path=getattr(args, "gems_hus_root", str(paths.HUS_ROOT)),
         data_path=getattr(args, "gems_hus_data", "dynamic"),
         dynamic_cols=hus_cols,
     ))
@@ -2178,7 +2157,7 @@ class _Dataset_GEMS_DK_GER_HUS_Forecast:
         shared = _shared_combined_kwargs(args)
         if flag == "train":
             return Dataset_GEMS_Combined(args, sources=sources, flag=flag, **{**shared, **kw})
-        forecast_dir = getattr(args, "forecast_dir", "dataset/denmark_data/ecmwf_forecast")
+        forecast_dir = getattr(args, "forecast_dir", str(paths.ECMWF_FORECAST_DIR))
         return Dataset_GEMS_Forecast(
             args, sources=sources, forecast_dir=forecast_dir, flag=flag,
             **{**shared, **kw},
@@ -2265,26 +2244,26 @@ def sample_holdout(config):
         )
 
     if mode in ("dk", "dk_forecast"):
-        return sample(_DK_KW, config.get("root_path", "dataset/denmark_data"),
+        return sample(_DK_KW, config.get("root_path", str(paths.DK_ROOT)),
                       config.get("data_path", "dynamic"))
     if mode in ("ger", "ger_forecast"):
-        return sample(_GER_KW, config.get("root_path", "dataset/GEMS-GER_data"),
+        return sample(_GER_KW, config.get("root_path", str(paths.GER_ROOT)),
                       config.get("data_path", "dynamic"))
     if mode in ("hus", "hus_forecast"):
-        return sample(_HUS_KW, config.get("root_path", "dataset/groundwater/husum"),
+        return sample(_HUS_KW, config.get("root_path", str(paths.HUS_ROOT)),
                       config.get("data_path", "dynamic"))
     if mode in ("ger_hus", "ger_hus_forecast"):
-        ger = sample(_GER_KW, config.get("gems_ger_root", "dataset/GEMS-GER_data"),
+        ger = sample(_GER_KW, config.get("gems_ger_root", str(paths.GER_ROOT)),
                      config.get("gems_ger_data", "dynamic"))
-        hus = sample(_HUS_KW, config.get("gems_hus_root", "dataset/groundwater/husum"),
+        hus = sample(_HUS_KW, config.get("gems_hus_root", str(paths.HUS_ROOT)),
                      config.get("gems_hus_data", "dynamic"))
         return ger + hus
     if mode in ("combined", "combined_forecast", "combined_hus", "combined_hus_forecast"):
-        dk = sample(_DK_KW, config.get("gems_dk_root", "dataset/denmark_data"),
+        dk = sample(_DK_KW, config.get("gems_dk_root", str(paths.DK_ROOT)),
                     config.get("gems_dk_data", "dynamic"))
-        ger = sample(_GER_KW, config.get("gems_ger_root", "dataset/GEMS-GER_data"),
+        ger = sample(_GER_KW, config.get("gems_ger_root", str(paths.GER_ROOT)),
                      config.get("gems_ger_data", "dynamic"))
-        hus = (sample(_HUS_KW, config.get("gems_hus_root", "dataset/groundwater/husum"),
+        hus = (sample(_HUS_KW, config.get("gems_hus_root", str(paths.HUS_ROOT)),
                       config.get("gems_hus_data", "dynamic"))
                if mode.startswith("combined_hus") else [])
         return dk + ger + hus

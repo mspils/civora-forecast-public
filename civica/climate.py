@@ -112,9 +112,9 @@ class Era5Backend:
             return
         import xarray as xr
 
-        from preprocessing_scripts.era5_zarr import ZARR_PATH, open_era5
+        from gwl_data.era5_zarr import ZARR_PATH, open_era5
 
-        # The Zarr store (preprocessing_scripts/era5_zarr.py: the yearly CDS +
+        # The Zarr store (gwl_data/era5_zarr.py: the yearly CDS +
         # monthly ARCO files, kept current by the civica_forecasting service)
         # when it exists; the same values where both have data, reaching ~1
         # week before today. Otherwise the yearly netcdf files as before.

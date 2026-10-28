@@ -15,7 +15,7 @@ dataset clean, but they also discard every one of the longest DK records, so
 ``--no-filters`` (plus ``--out-dir``) builds the unfiltered pool needed for
 climatology / threshold-exceedance work:
 
-    python preprocessing_scripts/extract_era5_to_stations.py \
+    python -m gwl_data.extract_era5_to_stations \
         --no-filters --out-dir dataset/denmark_data/dynamic_all
 """
 
@@ -28,17 +28,14 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 
-try:  # script is run both as a module and directly from the repo root
-    from .station_filter import allowed_ts_ids
-except ImportError:
-    from station_filter import allowed_ts_ids
+from gwl_data import paths
+from gwl_data.station_filter import allowed_ts_ids
 
-#STATIC_CSV  = Path("dataset/denmark_data/static/watsonc_locations.csv")
-STATIC_CSV  = Path("dataset/denmark_data/static/static_features_dk.csv")
-LOCATIONS_CSV = Path("dataset/denmark_data/static/watsonc_locations.csv")
-ERA5_DIR    = Path("dataset/denmark_data/era5_dk")
-GWL_DIR     = Path("dataset/denmark_data/dynamic_groundwater")
-DYN_DIR     = Path("dataset/denmark_data/dynamic")
+STATIC_CSV  = paths.DK_STATIC_CSV
+LOCATIONS_CSV = paths.DK_LOCATIONS_CSV
+ERA5_DIR    = paths.ERA5_DIR
+GWL_DIR     = paths.DK_ROOT / "dynamic_groundwater"
+DYN_DIR     = paths.DK_ROOT / "dynamic"
 
 
 # ---------------------------------------------------------------------------
@@ -83,9 +80,9 @@ def load_era5(era5_dir: Path, *extra_dirs: Path, since=None) -> dict[str, xr.Dat
         return (len(stamp), stamp)  # yearly (4 digits) before monthly (6)
 
     result: dict[str, xr.DataArray] = {}
-    for vname, paths in groups.items():
+    for vname, files in groups.items():
         ds = xr.open_mfdataset(
-            sorted(paths, key=order), combine="nested", concat_dim="valid_time",
+            sorted(files, key=order), combine="nested", concat_dim="valid_time",
             data_vars="minimal", coords="minimal", compat="override",
             preprocess=lambda d: d.drop_vars(["number", "expver"], errors="ignore"),
         )

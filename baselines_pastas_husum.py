@@ -41,6 +41,7 @@ import pandas as pd
 import pastas_shim  # noqa: F401 - patches pastas on import, see that module
 import yaml
 from forecastlib import PastasWrapper
+from gwl_data import paths
 
 import pastas as ps
 
@@ -49,9 +50,9 @@ DEFAULT_CONFIG = Path("configs/pastas_husum.yaml")
 # ---------------------------------------------------------------------------
 # Optional pumping (well) stress - OFF by default, enable with --well-stress
 # ---------------------------------------------------------------------------
-PUMPING_CSV    = Path("dataset/groundwater/husum/pumping.csv")
-HUSUM_STATIC   = Path("dataset/groundwater/husum/static/husum_static.csv")
-LAGEDATEN_XLSX = Path("dataset/groundwater/old/K019-21_Poseidon_Q und WStand Husum.xlsx")
+PUMPING_CSV    = paths.HUS_ROOT / "pumping.csv"
+HUSUM_STATIC   = paths.HUS_ROOT / "static" / "husum_static.csv"
+LAGEDATEN_XLSX = paths.GROUNDWATER / "old" / "K019-21_Poseidon_Q und WStand Husum.xlsx"
 
 # Replaced production wells: predecessor pumping is merged into the successor
 # column (same site, non-overlapping active periods). br13 has no Lagedaten
@@ -240,7 +241,7 @@ def holdout_metrics(wrapper: PastasWrapper, obs: pd.Series,
 # ---------------------------------------------------------------------------
 # Issuance-anchored perfect-forecast metrics (known weather)
 # ---------------------------------------------------------------------------
-_ECMWF_FC_DIR = Path("dataset/denmark_data/ecmwf_forecast")
+_ECMWF_FC_DIR = paths.ECMWF_FORECAST_DIR
 _ISSUANCE_CACHE: pd.DatetimeIndex | None = None
 
 
@@ -665,9 +666,9 @@ def run_hyperopt(cfg: dict, cli) -> pd.DataFrame:
     data_cfg, model_cfg = cfg["data"], cfg["model"]
     test_start = pd.Timestamp(cli.test_start or data_cfg.get("test_start", "2022-01-01"))
     val_start = pd.Timestamp(data_cfg.get("val_start", "2021-01-01"))
-    dynamic_dir = Path(data_cfg.get("dynamic_dir", "dataset/groundwater/husum/dynamic"))
+    dynamic_dir = Path(data_cfg.get("dynamic_dir", paths.HUS_ROOT / "dynamic"))
     model_id = (cli.model_id or model_cfg.get("model_id", "pastas_v1")) + "_opt"
-    log_base = Path(cfg.get("log_base", "logs/pastas_husum"))
+    log_base = Path(cfg.get("log_base", paths.LOGS_ROOT / "pastas_husum"))
     bounds_cfg = cfg.get("parameter_bounds")
     selection = cfg.get("hyperopt", {}).get("selection", "aic")
 
@@ -758,10 +759,10 @@ def main() -> pd.DataFrame:
     data_cfg, model_cfg = cfg["data"], cfg["model"]
     evap_source = cli.evap_source or data_cfg.get("evap_source", "evaporation_sum")
     test_start = pd.Timestamp(cli.test_start or data_cfg.get("test_start", "2022-01-01"))
-    dynamic_dir = Path(data_cfg.get("dynamic_dir", "dataset/groundwater/husum/dynamic"))
+    dynamic_dir = Path(data_cfg.get("dynamic_dir", paths.HUS_ROOT / "dynamic"))
     model_id = cli.model_id or model_cfg.get("model_id", "pastas_v1")
     model_cfg = {**model_cfg, "model_id": model_id}
-    log_base = Path(cfg.get("log_base", "logs/pastas_husum"))
+    log_base = Path(cfg.get("log_base", paths.LOGS_ROOT / "pastas_husum"))
 
     pumping = coords = static = None
     if cli.well_stress:

@@ -62,43 +62,38 @@ config is ``_DK_KW`` with Husum paths:
         accumulated_cols=_ACCUMULATED_CANONICAL,
     )
 
-Run from the repo root:  python preprocessing_scripts/husum_harmonize.py
+Run:  python -m gwl_data.husum_harmonize
 """
 
 import re
 import subprocess
-import sys
-from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import rasterio
 from pyproj import Transformer
 
-# Repo root on sys.path so the STATIC_COLS definition is shared with
-# dataset.py instead of drifting in a copy here (imports torch, ~20 s).
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from denmark_static_features import (
+from gwl_data import paths
+from gwl_data.denmark_static_features import (
     add_corine_features,
     add_hysog_feature,
 )
-from era5_zarr import ZARR_PATH as ERA5_ZARR
-from era5_zarr import open_era5
-from extract_era5_to_stations import _rh, load_era5, sample_at_point
-
-from dataset import COLS_CAT, COLS_REAL, INCORRECT_COLS
+from gwl_data.era5_zarr import ZARR_PATH as ERA5_ZARR
+from gwl_data.era5_zarr import open_era5
+from gwl_data.extract_era5_to_stations import _rh, load_era5, sample_at_point
+from gwl_data.schema import COLS_CAT, COLS_REAL, INCORRECT_COLS
 
 # ---------------------------------------------------------------------------
 # Paths
 # ---------------------------------------------------------------------------
-GWL_CSV     = Path("dataset/groundwater/agua/grundwasser.csv")
-NEW_XLSX    = Path("dataset/groundwater/agua/K019-21_251029_Poseidon_TagesQ und WStand Husum.xlsx")
-META_XLSX   = Path("dataset/groundwater/old/K019-21_Poseidon_Q und WStand Husum.xlsx")
-RASTER_ROOT = Path("dataset/denmark_data")            # corine/, hysog/, eu_mohp/, dem/
+GWL_CSV     = paths.GROUNDWATER / "agua" / "grundwasser.csv"
+NEW_XLSX    = paths.GROUNDWATER / "agua" / "K019-21_251029_Poseidon_TagesQ und WStand Husum.xlsx"
+META_XLSX   = paths.GROUNDWATER / "old" / "K019-21_Poseidon_Q und WStand Husum.xlsx"
+RASTER_ROOT = paths.DK_ROOT            # corine/, hysog/, eu_mohp/, dem/
 DE_DEM      = RASTER_ROOT / "dem" / "copdem30_de_1.tif"
-GWN1000_TIF = Path("dataset/groundwater/GWN1000_v1/tiff/GWN1000__3034_v1_raster1.tif")
+GWN1000_TIF = paths.GROUNDWATER / "GWN1000_v1" / "tiff" / "GWN1000__3034_v1_raster1.tif"
 ERA5_DIR    = RASTER_ROOT / "era5_dk"
-OUT_ROOT    = Path("dataset/groundwater/husum")
+OUT_ROOT    = paths.HUS_ROOT
 STATIC_OUT  = OUT_ROOT / "static" / "husum_static.csv"
 DYNAMIC_OUT = OUT_ROOT / "dynamic"
 MERGED_OUT  = OUT_ROOT / "gwl_merged.csv"             # wide GWL, old + logger extension

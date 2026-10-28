@@ -4,8 +4,8 @@ The same ERA5 as ``era5_download.py`` fetches from CDS, without the CDS queue:
 one month of all 13 variables over the Danish bbox takes ~3 min instead of
 hours. Needs the ``alternative-sources`` extra (gcsfs, zarr); no credentials.
 
-    python preprocessing_scripts/era5_arco.py 2026-08-01 2026-09-30
-    python preprocessing_scripts/era5_arco.py 2026-08-01 2026-09-30 --dry-run
+    python -m gwl_data.era5_arco 2026-08-01 2026-09-30
+    python -m gwl_data.era5_arco 2026-08-01 2026-09-30 --dry-run
 
 Writes ``era5_YYYYMM_<variable>_<stat>.nc`` to ``era5_dk_monthly/``, in the
 format of the CDS daily-statistics files: same short names (tp, t2m, ...),
@@ -46,15 +46,13 @@ import pandas as pd
 import xarray as xr
 import yaml
 
-try:  # script is run both as a module and directly from the repo root
-    from .era5_download import _DEFAULT_CONFIG, _DOWNLOAD_SPECS
-except ImportError:
-    from era5_download import _DEFAULT_CONFIG, _DOWNLOAD_SPECS
+from gwl_data import paths
+from gwl_data.era5_download import _DEFAULT_CONFIG, _DOWNLOAD_SPECS
 
 logger = logging.getLogger(__name__)
 
 ARCO_STORE = "gs://gcp-public-data-arco-era5/ar/full_37-1h-0p25deg-chunk-1.zarr-v3"
-MONTHLY_DIR = Path("dataset/denmark_data/era5_dk_monthly")
+MONTHLY_DIR = paths.ERA5_MONTHLY_DIR
 
 _REDUCE = {"mean": "mean", "max": "max", "min": "min", "sum": "sum"}
 

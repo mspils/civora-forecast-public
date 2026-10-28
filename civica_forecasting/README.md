@@ -72,7 +72,7 @@ for every run, so past forecasts can later be checked against what happened.
 A refresh with nothing new takes ~15 s.
 
 **Weather store.** The service reads ERA5 from `dataset/denmark_data/era5_dk.zarr`
-(`preprocessing_scripts/era5_zarr.py`), a derived copy of the netcdf files in
+(`gwl_data/era5_zarr.py`), a derived copy of the netcdf files in
 `era5_dk/` (CDS) and `era5_dk_monthly/` (ARCO), which stay the source for the
 training pipeline. Built on first use (~10 s, 127 MB), then synced each
 refresh (~1 s: the last 100 days rewritten for ERA5T → final, new days
@@ -130,7 +130,7 @@ python -m civica_forecasting.update 35163 ... --skip-download                 # 
 1. **GWL**: the whole daily record from WatsonC, no credentials needed →
    `dynamic_forecast_gwl/`.
 2. **ERA5**, default `--era5-source arco`: monthly files from ARCO-ERA5 on
-   Google Cloud (`preprocessing_scripts/era5_arco.py`) for every day after
+   Google Cloud (`gwl_data/era5_arco.py`) for every day after
    the yearly CDS files in `era5_dk/` end → `era5_dk_monthly/`. ~3 min per
    month, no queue, no credentials; needs the `alternative-sources` extra
    (`uv sync --extra alternative-sources`). It is the same ERA5: the daily
@@ -174,7 +174,7 @@ change the per-well scalers of every trained well.
 
 Only Danish WatsonC wells. A well also needs a row in
 `static/static_features_dk.csv`; `update` stops and says so if it has none
-(built by `preprocessing_scripts/denmark_static_features.py`).
+(built by `gwl_data/denmark_static_features.py`).
 
 ### 2. Forecast
 

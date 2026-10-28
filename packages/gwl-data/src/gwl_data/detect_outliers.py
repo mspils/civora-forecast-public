@@ -36,8 +36,10 @@ from sklearn.neighbors import LocalOutlierFactor
 from sklearn.preprocessing import StandardScaler
 from statsmodels.tsa.seasonal import seasonal_decompose
 
+from gwl_data import paths
+
 # === CONFIG ===========================================================
-base_dir = Path("dataset/denmark_data")
+base_dir = paths.DK_ROOT
 dyn_dir = base_dir / "dynamic"          # per-well input files
 file_pattern = "DK_*.csv"
 target = "GWL"                          # column to scan for outliers

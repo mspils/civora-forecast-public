@@ -6,8 +6,8 @@
 carries the measurements, so every number in poster/PLAN.md Phase 3f can be
 re-derived rather than taken on trust:
 
-    python preprocessing_scripts/husum_qc.py            # table + both figures
-    python preprocessing_scripts/husum_qc.py --no-plot
+    python -m gwl_data.husum_qc            # table + both figures
+    python -m gwl_data.husum_qc --no-plot
 
 The three tests, in the order they have to be applied:
 
@@ -36,11 +36,13 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-AGUA = Path("dataset/groundwater/agua")
+from gwl_data import paths
+
+AGUA = paths.GROUNDWATER / "agua"
 OLD_CSV = AGUA / "grundwasser.csv"
 LOGGER_XLSX = AGUA / "K019-21_251029_Poseidon_TagesQ und WStand Husum.xlsx"
 LOGGER_SHEET = "Wasserstand 4-24 bis 6-25"
-CLEAN_DIR = Path("dataset/groundwater/husum/dynamic")
+CLEAN_DIR = paths.HUS_ROOT / "dynamic"
 FIGDIR = Path("poster/figures")
 
 SEAM = pd.Timestamp("2024-06-18")   # start of dense logger coverage
@@ -191,7 +193,7 @@ def plot_cleaned(df=None, name="husum_all13_cleaned.png"):
     """The series that survive, raw underneath, corrections annotated."""
     import matplotlib.pyplot as plt
 
-    from husum_harmonize import LEVEL_SHIFTS, TRUNCATE  # decisions live there
+    from gwl_data.husum_harmonize import LEVEL_SHIFTS, TRUNCATE  # decisions live there
 
     df = load_merged() if df is None else df
     clean = {p.stem[4:]: pd.read_csv(p, index_col=0, parse_dates=True).GWL.dropna()
@@ -255,6 +257,4 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    import sys
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
     main()

@@ -29,6 +29,7 @@ import pandas as pd
 from forecastlib.utils.tools import load_model_settings
 
 from civica_forecasting.data import LocalDataset, LocalForecastDataset, resample_rule
+from gwl_data import paths
 from dataset import (
     _DK_KW,
     _GER_KW,
@@ -47,9 +48,9 @@ from transfer_eval import predict_dense, resolve_device
 # id prefix -> (source bundle, default root) for wells from a source the run
 # did not train on.
 _PREFIX_SOURCES = {
-    "DK_": (_DK_KW, "dataset/denmark_data"),
-    "MW_": (_GER_KW, "dataset/GEMS-GER_data"),
-    "HUS_": (_HUS_KW, "dataset/groundwater/husum"),
+    "DK_": (_DK_KW, str(paths.DK_ROOT)),
+    "MW_": (_GER_KW, str(paths.GER_ROOT)),
+    "HUS_": (_HUS_KW, str(paths.HUS_ROOT)),
 }
 _MODE_BY_CLASS = {cls.__name__: mode.removesuffix("_forecast")
                   for mode, cls in DATASET_MODES.items()}
@@ -303,7 +304,7 @@ def load_forecaster(run_dir, wells, *, ensemble: bool = False, data_path=None,
     args.eval_full_series = True
     if ensemble:
         fc_dir = forecast_dir or getattr(args, "forecast_dir", None) or \
-            "dataset/denmark_data/ecmwf_forecast"
+            str(paths.ECMWF_FORECAST_DIR)
         ds = LocalForecastDataset(args, sources=infer_sources, flag="test", wells=scaled,
                                   forecast_dir=fc_dir, open_horizon=open_horizon,
                                   frames=frames, **common)

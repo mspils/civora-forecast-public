@@ -106,7 +106,7 @@ flowchart TD
         P1["pool.write() x3"] --> P2["wells.write()"]
         P2 --> P3["statics.write()"]
     end
-    P1 -.->|"station_filter.allowed_ts_ids()"| SF["preprocessing_scripts/<br/>station_filter.py"]
+    P1 -.->|"station_filter.allowed_ts_ids()"| SF["gwl_data/<br/>station_filter.py"]
     P2 -.->|"to_laea, block_key,<br/>haversine_km"| SP["spatial.py"]
     P3 -.->|"country_auc()<br/>reported, not acted on"| AUC{{"statics_schema.json"}}
 ```

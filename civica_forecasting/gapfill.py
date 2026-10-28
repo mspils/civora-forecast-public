@@ -39,12 +39,13 @@ import json
 import urllib.parse
 import urllib.request
 import warnings
-from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
-CACHE = Path("dataset/denmark_data/gapfill")
+from gwl_data import paths
+
+CACHE = paths.DK_ROOT / "gapfill"
 DMI_URL = "https://opendataapi.dmi.dk/v2/climateData/collections/10kmGridValue/items?"
 DMI_START = "2016-01-01"
 # DMI parameter -> converter onto the ERA5 column's units.

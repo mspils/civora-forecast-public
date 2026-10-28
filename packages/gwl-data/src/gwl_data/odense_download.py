@@ -49,8 +49,8 @@ nine-month record.
 Both resolutions are therefore written, and ``baselines_pastas_odense.py``
 defaults to the daily one. Switching is a flag, not a re-download.
 
-    python preprocessing_scripts/odense_download.py
-    python preprocessing_scripts/odense_download.py --start 2025-11-01
+    python -m gwl_data.odense_download
+    python -m gwl_data.odense_download --start 2025-11-01
 """
 
 from __future__ import annotations
@@ -62,6 +62,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import requests
+
+from gwl_data import paths
 
 WATSON_URL = "https://api.calypso.watsonc.dk"
 DMI_URL = "https://dmigw.govcloud.dk/v2/metObs/collections/observation/items"
@@ -79,7 +81,7 @@ ODENSE_WELLS = [35163, 35196, 35229, 35230, 35262]
 # radiation also removes any spatial offset between the two drivers.
 RAIN_STATION = "06126"          # Aarslev, 11.6 km
 EVAP_STATION = "06126"          # same station
-OUT = Path("dataset/groundwater/odense")
+OUT = paths.ODENSE_ROOT
 
 
 def fetch_gwl(ts_id: int, start: str, stop: str) -> pd.Series:

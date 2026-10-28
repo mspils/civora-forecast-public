@@ -1,0 +1,32 @@
+[project]
+name = "gwl-data"
+version = "0.1.0"
+description = "Groundwater-level data: downloads, harmonisation and QC for the DK, GER, Husum and Odense sources, with ERA5 / ECMWF weather"
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = [
+    "dask>=2026.3.0",
+    "ecmwf-datastores-client>=0.5.1",
+    "gcsfs>=2026.8.1",
+    "geopandas>=1.1.3",
+    "matplotlib>=3.10.8",
+    "netcdf4>=1.7.4",
+    "numpy>=2.4.4",
+    "openpyxl>=3.1.5",
+    "pandas>=3.0.2",
+    "pyproj>=3.7.2",
+    "python-dotenv>=1.2.2",
+    "pyyaml>=6.0.3",
+    "rasterio>=1.5.0",
+    "requests>=2.33.1",
+    "scikit-learn>=1.8.0",
+    "shapely>=2.1.2",
+    "statsmodels>=0.14.6",
+    "tqdm>=4.67.3",
+    "xarray>=2026.4.0",
+    "zarr>=3.4.0",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"

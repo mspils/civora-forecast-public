@@ -42,11 +42,12 @@ import torch
 
 from civica_forecasting.gapfill import CACHE as GAPFILL_CACHE
 from civica_forecasting.gapfill import _climatology, precip_estimate
+from gwl_data import paths
 
 BUCKET = "ecmwf-open-data"
 CACHE = GAPFILL_CACHE / "ens"
 N_DAYS = 15                       # 0..360 h in 24 h steps
-SEAS5_DIR = Path("dataset/denmark_data/ecmwf_forecast")
+SEAS5_DIR = paths.ECMWF_FORECAST_DIR
 
 
 def _fs():
@@ -158,9 +159,9 @@ def ens_forecast(fc, run: pd.Timestamp | str | None = None,
     models, ``model_q*``.
     """
     from lightning_module import level_index
-    from preprocessing_scripts.era5_arco import MONTHLY_DIR
-    from preprocessing_scripts.era5_zarr import ZARR_PATH, open_era5
-    from preprocessing_scripts.extract_era5_to_stations import (
+    from gwl_data.era5_arco import MONTHLY_DIR
+    from gwl_data.era5_zarr import ZARR_PATH, open_era5
+    from gwl_data.extract_era5_to_stations import (
         ERA5_DIR,
         load_era5,
         sample_at_point,

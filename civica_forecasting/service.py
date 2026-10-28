@@ -42,6 +42,7 @@ import pandas as pd
 import yaml
 
 from civica_forecasting.store import DEFAULT_DB, Store
+from gwl_data import paths
 
 DEFAULT_CONFIG = Path("configs/civica_forecasting/service.yaml")
 
@@ -60,7 +61,7 @@ def load_config(path: Path | str = DEFAULT_CONFIG) -> dict:
     return cfg
 
 
-LOCATIONS_CSV = Path("dataset/denmark_data/static/watsonc_locations.csv")
+LOCATIONS_CSV = paths.DK_LOCATIONS_CSV
 
 
 def groundwater_ts_ids() -> set[str]:
@@ -68,7 +69,7 @@ def groundwater_ts_ids() -> set[str]:
     groundwater level (``station_filter``: borehole location type, 'Vandstand'
     parameter, DVR90 unit) -- the same positive list the training data was
     built with. Raises if the list cannot be read: nothing unverified gets in."""
-    from preprocessing_scripts.station_filter import allowed_ts_ids
+    from gwl_data.station_filter import allowed_ts_ids
 
     ok = allowed_ts_ids(LOCATIONS_CSV, verbose=False)
     if ok is None:
@@ -112,7 +113,7 @@ def cell_weather(era5: dict, cell: tuple[float, float]) -> pd.DataFrame:
     """``era5_frame`` of one ERA5 cell. From the Zarr store (``era5_zarr``)
     the full 17-variable history of a cell reads in ~0.1 s (4 s from the
     netcdf files), so no per-cell cache is kept."""
-    from preprocessing_scripts.extract_era5_to_stations import era5_frame
+    from gwl_data.extract_era5_to_stations import era5_frame
 
     return era5_frame(era5, cell[1], cell[0])
 
@@ -158,7 +159,7 @@ def fetch_gwl(store: Store, wells, overlap_days: int = 30) -> list[str]:
     """New GWL from WatsonC into the store: per well the days from
     *overlap_days* before the last stored one (a new well: its whole record),
     hourly bins and UTC-day means. Returns 'DK_x ..last day' per updated well."""
-    from preprocessing_scripts.denmark_static_features import WatsonCAPI, daily_utc_mean
+    from gwl_data.denmark_static_features import WatsonCAPI, daily_utc_mean
 
     api, got = WatsonCAPI(), []
     today = pd.Timestamp.now().normalize()
@@ -210,7 +211,7 @@ def refresh(cfg: dict, store: Store | None = None, say=print) -> None:
     # 2. ERA5 top-up ---------------------------------------------------------------
     with _Step(store, "era5", say) as s:
         from civica_forecasting.update import cds_covered_until
-        from preprocessing_scripts.era5_arco import download_era5_arco
+        from gwl_data.era5_arco import download_era5_arco
 
         covered = cds_covered_until()
         start = covered + pd.Timedelta(days=1) if covered is not None else pd.Timestamp("2005-01-01")
@@ -219,11 +220,11 @@ def refresh(cfg: dict, store: Store | None = None, say=print) -> None:
 
     # the Zarr copy every weather read below uses (built on first use)
     with _Step(store, "era5 zarr", say) as s:
-        from preprocessing_scripts.era5_zarr import sync
+        from gwl_data.era5_zarr import sync
 
         s.done(sync())
 
-    from preprocessing_scripts.era5_zarr import open_era5
+    from gwl_data.era5_zarr import open_era5
 
     era5 = open_era5()
     cells = sorted(set(zip(wells.cell_lat, wells.cell_lon, strict=True)))

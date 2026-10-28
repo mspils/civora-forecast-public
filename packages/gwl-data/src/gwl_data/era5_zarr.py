@@ -1,7 +1,7 @@
 """One appendable Zarr store of the Danish ERA5 daily statistics.
 
-    python preprocessing_scripts/era5_zarr.py build     # once, from the netcdf files
-    python preprocessing_scripts/era5_zarr.py sync      # after new downloads
+    python -m gwl_data.era5_zarr build     # once, from the netcdf files
+    python -m gwl_data.era5_zarr sync      # after new downloads
 
 A DERIVED copy of the netcdf files in ``era5_dk/`` (CDS, yearly) and
 ``era5_dk_monthly/`` (ARCO, monthly) -- those stay the source and are what the
@@ -34,14 +34,11 @@ from pathlib import Path
 import pandas as pd
 import xarray as xr
 
-try:  # script is run both as a module and directly from the repo root
-    from .era5_arco import MONTHLY_DIR
-    from .extract_era5_to_stations import ERA5_DIR, load_era5
-except ImportError:
-    from era5_arco import MONTHLY_DIR
-    from extract_era5_to_stations import ERA5_DIR, load_era5
+from gwl_data import paths
+from gwl_data.era5_arco import MONTHLY_DIR
+from gwl_data.extract_era5_to_stations import ERA5_DIR, load_era5
 
-ZARR_PATH = Path("dataset/denmark_data/era5_dk.zarr")
+ZARR_PATH = paths.ERA5_ZARR
 DIRS = (ERA5_DIR, MONTHLY_DIR)
 TIME_CHUNK = 730
 REVISE_DAYS = 100

@@ -50,16 +50,16 @@ simulation and starts wherever the fit happens to sit.
 
 from __future__ import annotations
 
-from pathlib import Path
 
 import numpy as np
 import pandas as pd
+from gwl_data import paths
 import pastas_shim  # noqa: F401 - patches pastas on import
 from forecastlib import PastasWrapper
 
-DATA_DAILY = Path("dataset/groundwater/odense/odense_daily.csv")
-DATA_HOURLY = Path("dataset/groundwater/odense/odense_hourly.csv")
-LOG_BASE = Path("logs/pastas_odense")
+DATA_DAILY = paths.ODENSE_ROOT / "odense_daily.csv"
+DATA_HOURLY = paths.ODENSE_ROOT / "odense_hourly.csv"
+LOG_BASE = paths.LOGS_ROOT / "pastas_odense"
 WELLS = ["DK_35163", "DK_35196", "DK_35229", "DK_35230", "DK_35262"]
 
 #: Fit before this, score after. ~6 months of fit and ~3.5 of test out of the

@@ -28,7 +28,9 @@ from pathlib import Path
 
 import pandas as pd
 
-DEFAULT_DB = Path("dataset/denmark_data/civica_forecasting.sqlite")
+from gwl_data import paths
+
+DEFAULT_DB = paths.DK_ROOT / "civica_forecasting.sqlite"
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS wells (

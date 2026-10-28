@@ -37,10 +37,8 @@ from rasterio.windows import Window
 from shapely.ops import linemerge, unary_union
 from tqdm import tqdm
 
-try:  # script is run both as a module and directly from the repo root
-    from .station_filter import filter_groundwater_locations
-except ImportError:
-    from station_filter import filter_groundwater_locations
+from gwl_data import paths
+from gwl_data.station_filter import filter_groundwater_locations
 
 
 # ---------------------------------------------------------------------------
@@ -875,7 +873,7 @@ def add_stream_distances(
 # ---------------------------------------------------------------------------
 
 def main(
-    output_root: Path = Path("dataset/denmark_data"),
+    output_root: Path = paths.DK_ROOT,
     force_overwrite: bool = False,
     force_overwrite_dynamic: bool = False,
     download_dynamic: bool = True,
@@ -944,7 +942,7 @@ if __name__ == "__main__":
     import argparse
 
     parser = argparse.ArgumentParser(description="Build Denmark static feature dataset")
-    parser.add_argument("--output-root", default="dataset/denmark_data")
+    parser.add_argument("--output-root", default=str(paths.DK_ROOT))
     parser.add_argument("--force", action="store_true", help="Recompute all static features")
     parser.add_argument("--force-dynamic", action="store_true", help="Re-download all GWL time series")
     parser.add_argument("--no-dynamic", action="store_true", help="Skip GWL download, use existing files only")
