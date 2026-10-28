@@ -1,0 +1,42 @@
+# civica_forecasting service: what the refresh loop maintains in the store.
+#
+#   python -m civica_forecasting.service --once            # one refresh
+#   python -m civica_forecasting.service                   # refresh every refresh_hours
+#   python -m civica_forecasting.dashboard                 # dashboard, with the loop inside
+db: dataset/denmark_data/civica_forecasting.sqlite
+
+# Wells added to the store on start (more can be added from the dashboard).
+wells: [DK_35163, DK_35196, DK_35229, DK_35230, DK_35262, DK_26493, DK_26487, DK_26488]
+
+# Precipitation-only models (forecast_vars: [precip]) driven by the ECMWF
+# 15-day ensemble. A run directory that does not exist yet is skipped with a
+# log entry, so this can point at a training that is still running.
+models:
+  - name: w12p8_precip
+    run_dir: logs/civica_forecasting/combined_w12p8/forecast_precip/combined/lightning_logs/version_0
+
+refresh_hours: 6          # ENS 00z is complete ~08 UTC, WatsonC and ERA5 update daily
+gwl_overlap_days: 30      # re-fetch this much before the last stored day (late revisions)
+rain_history_days: 730    # observed rain kept in the store per cell
+gap_fill_days: 10         # see civica_forecasting/gapfill.py
+write_model_input_files: false   # true: also write dynamic_forecast/DK_<id>.csv (inspection only)
+
+# High-water alerts (civica_forecasting/alerts.py): classes by the depth of the
+# water below ground, checked every check_hours (fetching only the GWL).
+alerts:
+  thresholds_m: [2.0, 1.5, 1.0]   # watch / warning / alarm: closer than this to the surface
+  per_well: {}                    # e.g. DK_35163: [1.5, 1.0, 0.5]
+  check_hours: 2
+  hysteresis_m: 0.05              # back to a lower class only this far past the threshold
+  repeat_hours: 24                # remind while at watch or above; 0: only on changes
+  notify_decreases: true          # also mail "down" / "all clear"
+  stale_days: 3                   # mail once when a well sends nothing for this long
+  dashboard_url: null             # put into the mails
+  mail:
+    to: []                        # recipients
+    from: null
+    smtp_host: null               # unset: events are only logged in the store, not mailed
+    smtp_port: 587                # 465: SSL; otherwise STARTTLS if starttls
+    starttls: true
+    user: null
+    password_env: GWL_SMTP_PASSWORD   # the password is read from this environment variable

@@ -1,0 +1,186 @@
+# DK + GER combined, weekly TFT for civica_forecasting: 12 weeks in, 8 out.
+#
+# Built for forecasting a few recently installed sensors (the Odense civica
+# wells run from 2025-11, ~40 weeks by now). The poster models need a 31-week
+# encoder, which those records cannot fill; 12 weeks can, and an 8-week horizon
+# is what the use case asks for.
+#
+# Six arms (see `combinations`), identical otherwise:
+#
+#   forecast         ECMWF precipitation/evaporation as known-future inputs
+#                    (forecast_in_mark; perfect foresight during training,
+#                    real ensembles in the realfc_* evaluation)
+#   forecast_precip  precipitation as the only known-future input
+#   noforecast       use_forecasts: false -- past weather only, the future is
+#                    the calendar. The floor the forecast arms have to beat.
+#   *_diff           the same, predicting weekly changes instead of levels.
+#
+# All pinball + per_var. Same patience for all on purpose: the poster's
+# no-forecast control got patience 10 against its twin's 3, and every gap read
+# off that pair carries the asymmetry. Here the arms differ in one knob each.
+#
+# Everything not commented is gemsdk_tft_combined_weekly.yaml.
+#
+#   python gemsdk_main.py --yaml configs/civica_forecasting/gemsdk_tft_combined_w12p8.yaml --gpu 0
+#
+# Then, per arm:
+#   from civica_forecasting import load_forecaster
+#   load_forecaster("logs/civica_forecasting/combined_w12p8/forecast/combined/"
+#                   "lightning_logs/version_0", wells, data_path="dynamic_forecast",
+#                   data_end="2100", ensemble=True)
+defaults:
+  model_id: gemsdk_tft_combined_w12p8
+  model: TemporalFusionTransformer
+
+  seq_len: 12
+  label_len: 8          # <= seq_len
+  pred_len: 8
+  itr: 1
+  log_dir: logs/civica_forecasting/combined_w12p8   # overridden per arm below
+
+  num_workers: 10
+  train_epochs: 50
+  batch_size: 512
+  # 5, not the poster's 3: the no-forecast control stopped with its best
+  # val_loss at epoch 0 under patience 3, which cannot be told apart from an
+  # unlucky stop. Applied to BOTH arms.
+  patience: 5
+  learning_rate: 0.0001
+  loss: pinball
+  quantiles: [0.1, 0.5, 0.9]
+  known_embed: per_var
+  lradj: cosine
+
+  data: GEMSDK
+  root_path: dataset/denmark_data
+  data_path: dynamic
+  gems_dk_root:  dataset/denmark_data
+  gems_dk_data:  dynamic
+  gems_ger_root: dataset/GEMS-GER_data
+  gems_ger_data: dynamic
+
+  target: GWL
+  date_col: date
+  features: MS
+  freq: W
+  diff: false
+
+  resample: W
+
+  forecast_in_mark: true
+  # Which weather variables are known-future inputs. Both is the poster
+  # layout; the *_precip arms below use precipitation alone, so ECMWF's
+  # open-data ensemble (15 days, updated 4x daily, no evaporation) can drive
+  # them for weeks 1-2.
+  forecast_vars: [evap, precip]
+  ext_forecast_length: 8     # unused under forecast_in_mark, kept for parity
+  forecast_dir: dataset/denmark_data/ecmwf_forecast
+
+  dynamic_cols_dk:  &dyn_cols
+    - GWL
+    - pr
+    - tas
+    - tasmax
+    - tasmin
+    - hurs
+    - evap_pot
+    - evap_act
+    - soil_moist
+    - soil_temp
+    - sro
+    - ssro
+    - sdwe
+    - sm
+    - sf
+  dynamic_cols_ger: *dyn_cols
+
+  # Weeks. One window is now 12 + 8 = 20 rows, so the poster's 100 (sized for
+  # 31 + 30) threw away short Danish records this model can use. Measured on
+  # dynamic/ at the 2026-04-30 cutoff:
+  #   min_length 100: 300/474 DK wells, ~36.8k DK train windows
+  #   min_length  40: 474/474 DK wells, ~42.2k DK train windows
+  # The shortest DK record is 49 weeks, whose 70% train slice (34 rows) still
+  # holds 15 windows. Wells under ~100 weeks give no val windows (20% < 20
+  # rows) -- they train, they just do not enter val_loss.
+  min_length: 40
+
+  # Same fraction + seed as every poster run, so the held-out wells (and test
+  # metrics) are comparable. The Odense sensors are not in dynamic/ at all, so
+  # they are unseen either way.
+  holdout_fraction: 0.1
+  holdout_seed: 42
+
+  train_ratio: 0.7
+  val_ratio: 0.2
+
+  decomp_type: series_decomp
+  checkpoints: ./checkpoints/
+
+  des: Exp
+  task_name: long_term_forecast
+
+  expand: 2
+  d_conv: 4
+  top_k: 5
+  num_kernels: 6
+  d_model: 64
+  n_heads: 8
+  e_layers: 2
+  d_layers: 1
+  d_ff: 256
+  moving_avg: 13
+  factor: 3
+  distil: true
+  dropout: 0.1
+  embed: timeF
+  activation: gelu
+  channel_independence: 1
+  decomp_method: moving_avg
+  use_norm: 1
+  down_sampling_layers: 0
+  down_sampling_window: 1
+  down_sampling_method: avg
+  seg_len: 16
+  p_hidden_dims:
+    - 128
+    - 128
+  p_hidden_layers: 2
+  augmentation_ratio: 0
+
+combinations:
+  - dataset_mode:
+      - combined
+    # 2 x 2: weather forecast yes/no x level/difference target. All keys in
+    # ONE group: every arm sets log_dir, and as separate groups the later
+    # would silently win.
+    #
+    # diff: true predicts the weekly CHANGE and integrates it back
+    # (level = last observed level + cumsum), see gemsdk_tft_ger_diff.yaml
+    # for the two fixes that made it valid. For pinball, the quantiles are
+    # cumulated per level, so the bands are an upper bound on the true width
+    # (LightningModule_GEMS.predict_step). The input gains one column
+    # (GWL_d1), so diff runs are not comparable to level runs arm-for-arm
+    # beyond the scored metrics.
+    arms:
+      - use_forecasts: true
+        diff: false
+        log_dir: logs/civica_forecasting/combined_w12p8/forecast
+      - use_forecasts: false
+        diff: false
+        log_dir: logs/civica_forecasting/combined_w12p8/noforecast
+      - use_forecasts: true
+        diff: true
+        log_dir: logs/civica_forecasting/combined_w12p8/forecast_diff
+      - use_forecasts: false
+        diff: true
+        log_dir: logs/civica_forecasting/combined_w12p8/noforecast_diff
+      # Precipitation as the only forecast input (evaporation stays an
+      # observed past input like every other weather column).
+      - use_forecasts: true
+        forecast_vars: [precip]
+        diff: false
+        log_dir: logs/civica_forecasting/combined_w12p8/forecast_precip
+      - use_forecasts: true
+        forecast_vars: [precip]
+        diff: true
+        log_dir: logs/civica_forecasting/combined_w12p8/forecast_precip_diff
