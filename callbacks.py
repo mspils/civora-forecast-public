@@ -24,6 +24,8 @@ from forecastlib.utils.quantile import (
 from lightning.pytorch.callbacks import Callback, TQDMProgressBar
 from torch.utils.data import DataLoader
 
+from lightning_module import level_index
+
 
 class GemsGerCallback(Callback):
     """Per-location metric logging + optional real-forecast comparison.
@@ -36,8 +38,9 @@ class GemsGerCallback(Callback):
          targets come back in *per-well z-scored* space - LightningModule_GEMS
          skips the misleading parent inverse_transform. This callback
          undoes the per-well scaling using ``dataset.dynamic_scalers``
-         and ``pl_module.target_idx`` before computing metrics, so
-         numbers are in the target's original units (meters of GWL).
+         at the level column (``lightning_module.level_index``) before
+         computing metrics, so numbers are in the target's original units
+         (meters of GWL).
       3. Logs aggregate metrics ``{subset}_{metric}`` and per-well
          metrics ``test_{metric}_{ts_id}`` (using ``dataset.cutoffs`` /
          ``dataset.mw_list``).
@@ -142,19 +145,10 @@ class GemsGerCallback(Callback):
 
     @staticmethod
     def _target_scalar_index(pl_module):
-        """Resolve the single target column index for per-well un-scaling.
-
-        ``args.target_idx`` from ``CustomDataModule.infer_args`` is a list
-        in MS / S mode; for our use-case it always has one entry.
-        """
-        idx = pl_module.target_idx
-        if hasattr(idx, "__len__"):
-            if len(idx) != 1:
-                raise ValueError(
-                    f"Per-well un-scaling assumes a single target column; got target_idx={list(idx)}"
-                )
-            return int(idx[0])
-        return int(idx)
+        """Resolve the column index for per-well un-scaling: the LEVEL
+        column, which is what predict_step returns even for diff runs (see
+        lightning_module.level_index)."""
+        return level_index(pl_module)
 
     def _unscale_per_well(self, pred, true, dataset, target_idx, band=None):
         """Apply ``dataset.dynamic_scalers[mw_id]`` per-well to bring
@@ -193,31 +187,40 @@ class GemsGerCallback(Callback):
             last = cut_off
         return pred_out, true_out, band_out
 
+    # Metrics normalised by the variance of the target. Computed naively over
+    # the samples of ALL wells, that variance is the spread BETWEEN the wells'
+    # absolute levels (sea level to hundreds of metres), which pinned every
+    # logged {prefix}_nse at 0.99999 whatever the model did -- while the
+    # per-well median on the same predictions fell to -2 at week 30. Pooled
+    # properly, each well's squared deviations are taken around its OWN mean:
+    # 1 - sum_w SSE_w / sum_w SST_w, the definition poster/figures._pooled_nse
+    # uses on the eval CSVs.
+    _WITHIN_WELL_POOLED = frozenset({"nse", "r2"})
+    # No meaningful pooled value across wells at all (its correlation, spread
+    # and mean ratios are all dominated by level differences); only the
+    # well summaries are recorded.
+    _NOT_POOLED = frozenset({"kge"})
+
     def _record_metrics(self, metric_dict, prefix, pred, true, dataset, per_location,
                         agg_keys=None):
         """Compute every chosen metric on (true, pred).
 
-        Always records the pooled aggregate ``{prefix}_{metric}`` (over all
-        samples of every well). For variance-normalised metrics (NSE / R2) the
-        pooled value is misleading: pooling wells whose GWL sits at different
-        levels makes the variance denominator the *between-well* spread, which
-        pins the score near 1. So when per-location data is available this also
-        records the meaningful summaries ACROSS wells - the per-well metric
-        averaged over wells:
+        Records the pooled aggregate ``{prefix}_{metric}`` over all samples of
+        every well -- for NSE / R2 with within-well variance (see
+        ``_WITHIN_WELL_POOLED``), and not at all for KGE. When the dataset
+        has well boundaries it also records the summaries ACROSS wells, the
+        per-well metric averaged over wells:
 
           * ``{prefix}_{metric}_wellmean`` / ``{prefix}_{metric}_wellmedian``
-          * the per-well entries ``{prefix}_{metric}_{ts_id}`` (parquet only)
           * holdout / seen well-summaries
             ``{prefix}_{holdout|seen}_{metric}_well{mean,median}`` when the
-            dataset designates holdout wells.
+            dataset designates holdout wells
+          * with ``per_location``, the per-well entries
+            ``{prefix}_{metric}_{ts_id}`` (parquet only).
 
         (median is the robust headline for NSE; mean matches the "average over
         single-well NSE" people usually quote.)"""
-        has_locations = (
-            per_location
-            and hasattr(dataset, "cutoffs")
-            and hasattr(dataset, "mw_list")
-        )
+        can_split = hasattr(dataset, "cutoffs") and hasattr(dataset, "mw_list")
         holdout_wells = getattr(dataset, "holdout_wells", None) or set()
 
         def _add(key, value):
@@ -240,21 +243,29 @@ class GemsGerCallback(Callback):
             _add(f"{prefix_tag}{m_name}_wellmedian", stacked.nanmedian(dim=0).values)
 
         for m_name, m_function in self.chosen_metrics.items():
-            # Pooled over all samples - kept for the per-sample error metrics
-            # (mae / rmse); for NSE / R2 prefer the well-summaries below.
-            _add(f"{prefix}_{m_name}", m_function(true, pred))
-
-            if not has_locations:
+            if not can_split:
+                _add(f"{prefix}_{m_name}", m_function(true, pred))
                 continue
+            if m_name not in self._WITHIN_WELL_POOLED | self._NOT_POOLED:
+                _add(f"{prefix}_{m_name}", m_function(true, pred))
 
             per_well, holdout_vals, seen_vals = [], [], []
+            sse = sst = 0.0
             last = 0
             for cut_off, mw_id in zip(dataset.cutoffs[1:], dataset.mw_list, strict=False):
-                v = m_function(true[last:cut_off], pred[last:cut_off])
-                metric_dict[f"{prefix}_{m_name}_{mw_id}"] = v  # per-well: parquet only
+                t, p = true[last:cut_off], pred[last:cut_off]
+                v = m_function(t, p)
+                if per_location:
+                    metric_dict[f"{prefix}_{m_name}_{mw_id}"] = v  # per-well: parquet only
                 per_well.append(v)
                 (holdout_vals if mw_id in holdout_wells else seen_vals).append(v)
+                if m_name in self._WITHIN_WELL_POOLED:
+                    t64, p64 = t.double(), p.double()
+                    sse = sse + torch.sum((t64 - p64) ** 2, dim=0)
+                    sst = sst + torch.sum((t64 - t64.mean(dim=0)) ** 2, dim=0)
                 last = cut_off
+            if m_name in self._WITHIN_WELL_POOLED:
+                _add(f"{prefix}_{m_name}", 1 - sse / sst)
 
             _well_summaries(f"{prefix}_", m_name, per_well)
             if holdout_wells:
@@ -428,6 +439,27 @@ class GemsGerCallback(Callback):
         (a mode-name -> class registry the training script may attach).
         Returns ``None`` for forecast-mode runs or when no mapping exists.
         """
+        # A run with use_forecasts=False has nothing to compare here. Since
+        # Dataset_GEMS_Forecast gained windows-only mode, building the forecast
+        # set no longer RAISES for such a run -- it succeeds, and the callback
+        # then holds a second full copy of the source alongside the training
+        # datamodule. On the combined (DK+GER) sources that is what got the
+        # process OOM-killed in on_fit_end, after training had finished.
+        #
+        # Skipping is also the correct result, not just the cheap one: with no
+        # forecast input every ensemble member predicts an identical
+        # trajectory, so realfc_test_* would equal perfectfc_test_* and equal
+        # the plain test_* pass up to the choice of origins, and the envelope
+        # coverage would be degenerate. The per-horizon curve these runs DO
+        # need comes from poster/eval_batch.py afterwards, which builds the set
+        # on its own without a training dataset resident.
+        if not getattr(args, "use_forecasts", True):
+            print("[GemsGerCallback] use_forecasts=False: skipping the "
+                  "real-forecast and perfect-foresight passes (every member "
+                  "would predict the same trajectory). Use "
+                  "poster/eval_batch.py for the per-horizon curve.")
+            return None
+
         if self.real_forecast_factory is not None:
             return self.real_forecast_factory(args)
 

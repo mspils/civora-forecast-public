@@ -67,8 +67,9 @@ from dataset import (
     _Dataset_GEMS_GER_Forecast,
     _Dataset_GEMS_GER_HUS_Forecast,
     random_holdout_wells,
+    static_scaler_from_args,
 )
-from lightning_module import LightningModule_GEMS, predict_per_member
+from lightning_module import LightningModule_GEMS, level_index, predict_per_member
 
 # KGE alongside NSE on purpose: NSE penalises variance and bias through one
 # squared term, so a model that damps the amplitude and one that is biased score
@@ -110,18 +111,44 @@ def load_run(run_dir, device=None):
     return LightningModule_GEMS.from_disk(Path(run_dir), device=resolve_device(device))
 
 
+# Per-source static file + id prefix, for runs that have to have their holdout
+# recomputed. Keyed by what appears in the saved `args.data` class name.
+_SOURCE_KW = {"HUS": _HUS_KW, "GER": _GER_KW, "DK": _DK_KW}
+
+
 def resolve_holdout_wells(args):
-    """The held-out ts_ids the model never trained on. Prefer the list stored
-    on ``args``; otherwise recompute deterministically from the same
-    fraction/seed gemsdk_main used."""
+    """The held-out ts_ids the model never trained on, or None if it held out
+    nothing.
+
+    Prefer the list stored on ``args``; otherwise recompute deterministically
+    from the same fraction/seed gemsdk_main used.
+
+    Two things this used to get wrong, both hit by hus_local:
+
+    * The static file was hard-coded to the DK one and combined with the run's
+      own ``root_path``, so a Husum run went looking for
+      ``dataset/groundwater/husum/static/static_features_dk.csv``. The filename
+      now follows the run's source.
+    * ``holdout_fraction`` of None meant "no location holdout was configured"
+      -- hus_local trains on every Husum well -- and the old default of 0.1
+      invented a holdout that the run never had. Returning None says so, and
+      the callers read it as "score every well", which for such a run is right:
+      its test split is by TIME, not by location.
+    """
     held = getattr(args, "holdout_wells", None)
     if held:
         return sorted(held)
-    frac = getattr(args, "holdout_fraction", 0.1) #TODO this is brittle over different versions of torch/numpy
+    frac = getattr(args, "holdout_fraction", None)
+    if not frac:
+        return None
     seed = getattr(args, "holdout_seed", 42)
+    name = str(getattr(args, "data", ""))
+    kw = next((v for k, v in _SOURCE_KW.items() if k in name), _DK_KW)
     return random_holdout_wells(
-        "static/static_features_dk.csv",
+        kw["static_filename"],
         fraction=frac, seed=seed,
+        static_id_col=kw.get("static_id_col", "ts_id"),
+        id_prefix=kw.get("id_prefix", "DK_"),
         root_path=getattr(args, "root_path", "dataset/denmark_data"),
     )
 
@@ -133,11 +160,16 @@ def forecast_class_for(run_dir, device=None):
     train pass uses shift-mode so the per-well scalers fit on the full pre-2013
     range), and combined runs ``_Dataset_GEMS_DK_GER_Forecast``."""
     name = str(load_model_settings(Path(run_dir), device).data)
-    has_dk, has_ger = "DK" in name, "GER" in name
+    has_dk, has_ger, has_hus = "DK" in name, "GER" in name, "HUS" in name
     if has_dk and has_ger:
         return _Dataset_GEMS_DK_GER_Forecast
     if has_ger:
         return _Dataset_GEMS_GER_Forecast
+    if has_hus:
+        # A Husum-only run (hus_local) scored on its OWN test set. Without this
+        # it fell through to the DK class and would have been built against a
+        # source it never saw.
+        return DATASET_MODES["hus_forecast"]
     return _Dataset_GEMS_DK_Forecast
 
 
@@ -292,9 +324,7 @@ def predict_dense(model, dataset, batch_size=None, num_workers=0, wells=None):
     preds, trues = torch.cat(preds), torch.cat(trues)
     n_samples, pred_len = preds.shape
 
-    target_idx = model.target_idx
-    if hasattr(target_idx, "__len__"):
-        target_idx = int(target_idx[0])
+    target_idx = level_index(model)
 
     ts_ids, origins = [], []
     up, ut = preds.clone(), trues.clone()
@@ -348,7 +378,12 @@ def _check_husum_compat(dm_args, hus_root, ger_root=None):
 
     Returns the validated dynamic-cols list for the Husum source.
     """
+    # The reference source is whatever the run TRAINED on, not GER by
+    # assumption: a DK-only run stores dynamic_cols_dk, and looking only for
+    # dynamic_cols_ger made it fail with "the run has no dynamic_cols_ger",
+    # which points at the wrong thing entirely.
     ger_cols = (getattr(dm_args, "dynamic_cols_ger", None)
+                or getattr(dm_args, "dynamic_cols_dk", None)
                 or getattr(dm_args, "dynamic_cols", None))
     if not ger_cols:
         raise ValueError(
@@ -366,7 +401,10 @@ def _check_husum_compat(dm_args, hus_root, ger_root=None):
 
     if ger_root is None:
         ger_root = getattr(dm_args, "root_path", "dataset/GEMS-GER_data")
-    ger_static = pd.read_csv(Path(ger_root) / _GER_KW["static_filename"], index_col=0)
+    # Which static file to read follows the source root, so a DK reference is
+    # read with the DK filename rather than the GER one.
+    ref_kw = _DK_KW if "denmark" in str(ger_root) else _GER_KW
+    ger_static = pd.read_csv(Path(ger_root) / ref_kw["static_filename"], index_col=0)
     hus_static = pd.read_csv(Path(hus_root) / _HUS_KW["static_filename"], index_col=0)
     for col in Dataset_GEMS.CATEGORICAL_COLS:
         if col not in ger_static.columns or col not in hus_static.columns:
@@ -417,7 +455,31 @@ def build_husum_eval_set(run_dir, device=None, full_series=False,
 
     name = str(getattr(dm_args, "data", ""))
     is_combined = "DK" in name and "GER" in name
-    if is_combined:
+    if "HUS" in name and not is_combined and "DK" not in name and "GER" not in name:
+        # hus_local: the run already trained on Husum, so its OWN test set is
+        # the Husum eval set -- there is no second source to pool in, no
+        # encoder union to reproduce and nothing to hold out (its split is by
+        # time, not by location). Falling through to the else-branch pointed
+        # gems_ger_root at the Husum directory and built _Dataset_GEMS_GER_HUS,
+        # i.e. the same wells loaded twice under two prefixes; before that it
+        # died in _check_husum_compat looking for a dynamic_cols_ger that a
+        # Husum run has no reason to carry.
+        return (build_dense_set(run_dir, device=device, full_series=full_series)
+                if dense else
+                build_forecast_set(run_dir, full_series=full_series, device=device,
+                                   forecast_cls=forecast_class_for(run_dir, device)))
+    if "DK" in name and not is_combined:
+        # DK-only run. The else-branch below assumes any non-combined run is a
+        # GER one and would point gems_ger_root at the Danish directory. Husum
+        # was harmonized ONTO the DK/ERA5 schema, so this is the closest of the
+        # three pairings, not a stretch -- it simply had no class until now.
+        ger_root = getattr(dm_args, "gems_dk_root", None) or getattr(
+            dm_args, "root_path", "dataset/denmark_data")
+        dm_args.gems_dk_root = ger_root
+        dm_args.gems_dk_data = getattr(dm_args, "data_path", "dynamic")
+        dm_args.data = (DATASET_MODES["dk_hus"] if dense
+                        else DATASET_MODES["dk_hus_forecast"])
+    elif is_combined:
         # combined runs already carry gems_dk_root / gems_ger_root (or their
         # defaults); the GER static path for the compat check comes from there.
         ger_root = getattr(dm_args, "gems_ger_root", "dataset/GEMS-GER_data")
@@ -436,6 +498,10 @@ def build_husum_eval_set(run_dir, device=None, full_series=False,
     dm_args.gems_hus_data = hus_data
     held = set(getattr(dm_args, "holdout_wells", None) or [])
     dm_args.holdout_wells = sorted(held | set(hus_ids))
+    # The encoders need no restriction here (_check_husum_compat guarantees
+    # Husum's classes are a subset), but the static scaler used to be refit
+    # with the Husum wells pooled in.
+    _reuse_training_statics(dm_args, "HUS_")
     if full_series:
         dm_args.eval_full_series = True
 
@@ -462,7 +528,7 @@ def _dk_static_by_ts_id(dk_root):
 
 
 def dk_clc_compatible(dk_root="dataset/denmark_data",
-                      ger_root="dataset/GEMS-GER_data"):
+                      ger_root="dataset/GEMS-GER_data", ref_kw=None):
     """DK ts_ids whose categorical statics only use values GER also has.
 
     Denmark's CORINE land cover carries classes that never occur around the
@@ -478,7 +544,13 @@ def dk_clc_compatible(dk_root="dataset/denmark_data",
     targets) only 2 of 47 are lost. Dropping CLC instead would force a retrain
     of all three arms.
     """
-    ger = pd.read_csv(Path(ger_root) / _GER_KW["static_filename"], index_col=0)
+    # `ref_kw` names the static FILE of the reference source. It defaults to
+    # GER because that is the transfer this was written for, but the same
+    # question is asked of a Husum-trained model -- and there the answer is far
+    # harsher: 11 wells span 4-5 CLC classes, so only 842/2067 DK wells (and
+    # 13/30 of the eval targets) are encodable at all.
+    ger = pd.read_csv(Path(ger_root) / (ref_kw or _GER_KW)["static_filename"],
+                      index_col=0)
     dk = _dk_static_by_ts_id(dk_root)
     ok = pd.Series(True, index=dk.index)
     for col in Dataset_GEMS.CATEGORICAL_COLS:
@@ -538,6 +610,27 @@ def _check_dk_compat(dm_args):
     return list(ger_cols)
 
 
+def _reuse_training_statics(dm_args, foreign_prefix):
+    """Give the pooled foreign wells the static encoding the run trained with.
+
+    Two things went wrong when a foreign source was pooled into an eval set:
+
+    * Excluding the CLC-incompatible wells from ``wells`` only kept them from
+      being SCORED: the LabelEncoders are fit on every row of every static
+      table, so the full Danish table still minted Denmark-only CORINE
+      classes. For the 45 scored DK wells of ger_transfer that recoded 8 of
+      495 categorical inputs (3 wells, each off by one class index).
+    * The static scaler was refit on the pooled well set, which moved every
+      static column: all 45 wells had an input off by > 0.1 std.
+
+    Restricting the foreign table's rows to the listed wells (a no-op when
+    ``wells`` is unset) leaves the encoders exactly as trained, and the run's
+    own static scaler replaces the refit.
+    """
+    dm_args.restrict_statics_to_wells = [foreign_prefix]
+    dm_args.static_scaler = static_scaler_from_args(dm_args)
+
+
 def build_dk_eval_set(run_dir, device=None, full_series=False,
                       dk_root="dataset/denmark_data", dk_data="dynamic",
                       dense=False):
@@ -583,9 +676,47 @@ def build_dk_eval_set(run_dir, device=None, full_series=False,
         return build_forecast_set(run_dir, flag="test",
                                   full_series=full_series, device=device)
 
+    if "HUS" in name and "GER" not in name:
+        # Husum -> DK. Schema-wise the cheapest of the three transfers: _DK_KW
+        # and _HUS_KW carry the IDENTICAL rename map, so the run's
+        # dynamic_cols_hus are already the DK canonical names and the joint
+        # dk_hus class (built for the reverse direction) serves unchanged.
+        #
+        # Statically it is the most expensive. The encoders were fit on 11
+        # wells, and Denmark's CORINE classes mostly are not among them, so the
+        # same subset rule that protects GER -> DK here removes most of the
+        # country. What survives is reported, not silently scored.
+        hus_root = getattr(dm_args, "root_path", "dataset/groundwater/husum")
+        hus_cols = getattr(dm_args, "dynamic_cols_hus", None) or getattr(
+            dm_args, "dynamic_cols", None)
+        dm_args.gems_hus_root = hus_root
+        dm_args.gems_hus_data = getattr(dm_args, "data_path", "dynamic")
+        dm_args.dynamic_cols_hus = hus_cols
+        dm_args.dynamic_cols_dk = hus_cols
+        dm_args.gems_dk_root = str(dk_root)
+        dm_args.gems_dk_data = dk_data
+        dm_args.data = (DATASET_MODES["dk_hus"] if dense
+                        else DATASET_MODES["dk_hus_forecast"])
+
+        compatible = dk_clc_compatible(dk_root, hus_root, ref_kw=_HUS_KW)
+        all_dk = dk_wells(dk_root, dk_data)
+        compatible = [w for w in compatible if w in set(all_dk)]
+        print(f"[transfer_eval] HUS -> DK: {len(all_dk) - len(compatible)}/"
+              f"{len(all_dk)} DK wells excluded for categorical statics unseen "
+              f"in Husum's 11 wells; see dk_clc_compatible().")
+        dm_args.wells = husum_wells(hus_root, dm_args.gems_hus_data) + compatible
+        held = set(getattr(dm_args, "holdout_wells", None) or [])
+        dm_args.holdout_wells = sorted(held | set(compatible))
+        _reuse_training_statics(dm_args, "DK_")
+        if full_series:
+            dm_args.eval_full_series = True
+        checkpoint_path = next((run_dir / "checkpoints").iterdir())
+        return CustomDataModule.load_from_checkpoint(
+            checkpoint_path, map_location=device, args=dm_args).test_set
+
     if "GER" not in name:
         raise ValueError(
-            f"--dk expects a GER-trained or DK-containing run, got data={name!r}."
+            f"--dk expects a GER-, HUS- or DK-trained run, got data={name!r}."
         )
 
     ger_root = getattr(dm_args, "root_path", "dataset/GEMS-GER_data")
@@ -614,6 +745,7 @@ def build_dk_eval_set(run_dir, device=None, full_series=False,
 
     held = set(getattr(dm_args, "holdout_wells", None) or [])
     dm_args.holdout_wells = sorted(held | (set(dm_args.wells) & set(all_dk)))
+    _reuse_training_statics(dm_args, "DK_")
     if full_series:
         dm_args.eval_full_series = True
 
@@ -1097,7 +1229,7 @@ def main():
               if args.dense else
               build_forecast_set(args.run_dir, flag="test",
                                  full_series=args.full_series, device=args.device))
-        held = resolve_holdout_wells(ds.args)
+        held = resolve_holdout_wells(ds.args) or []
         # Narrow to MW_* explicitly. On a combined run `held` also carries the 47
         # DK holdouts, and pooling them into a "GER" number would misreport a
         # cross-source average as in-domain skill.
@@ -1115,7 +1247,7 @@ def main():
               build_forecast_set(args.run_dir, flag="test",
                                  full_series=args.full_series, device=args.device))
         target_wells = args.wells
-        held = resolve_holdout_wells(ds.args)
+        held = resolve_holdout_wells(ds.args) or []
         print(f"[transfer_eval] {len(held)} holdout wells; "
               f"{len(ds.mw_list)} wells have forecast windows in the test set.")
 

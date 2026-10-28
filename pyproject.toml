@@ -31,6 +31,7 @@ dependencies = [
     "stats>=0.1.2a0",
     "openpyxl>=3.1.5",
     "pyarrow>=25.0.1",
+    "python-pptx>=1.0.2",
 ]
 
 [project.optional-dependencies]
@@ -40,6 +41,12 @@ dev = [
     "ruff>=0.16.3",
     "tensorboard>=2.20.0",
     "torch-tb-profiler>=0.4.3",
+]
+alternative-sources = [
+    "cfgrib>=0.9.15.1",
+    "eccodeslib>=2.49.0.30",
+    "gcsfs>=2026.8.1",
+    "zarr>=3.4.0",
 ]
 
 #[tool.uv.sources]

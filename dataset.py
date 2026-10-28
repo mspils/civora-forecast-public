@@ -14,6 +14,16 @@ from sklearn.preprocessing import LabelEncoder, StandardScaler
 from torch.utils.data import Dataset
 from tqdm import tqdm
 
+# PROJ must open its database before eccodes or the netCDF/HDF5 libraries are
+# loaded into the process: afterwards the next coordinate transform fails ("no
+# database context") or the process crashes (checked: eccodes-then-PROJ and
+# netCDF-read-then-PROJ crash, PROJ-first works, Zarr reads are unaffected).
+# The German source's EPSG:3035 coordinates are transformed in every dataset
+# build, so open it here, once, before anything else can load those libraries.
+from pyproj import Transformer as _Transformer
+
+_Transformer.from_crs("EPSG:3035", "EPSG:4326", always_xy=True)
+
 #in both sets, and look reasonable
 COLS_REAL = ["DTM20_SL", "DTM20_AS", "DTM20_TRI","DTM20_CI",
  'EU_MOHP_SD_1',
@@ -139,6 +149,32 @@ def random_holdout_wells(
     rng = np.random.default_rng(seed)
     chosen = rng.choice(np.asarray(ids), size=n, replace=False)
     return sorted(chosen.tolist())
+
+
+# Weather variables that can be forecast: key -> (data column, ECMWF file
+# stem). The order is the column order in the data -- evaporation first, as in
+# every run trained before forecast_vars existed.
+FORECAST_VARS = {
+    "evap":   ("evaporation_pred", "evaporation"),
+    "precip": ("precipitation_pred", "total_precipitation"),
+}
+
+
+def static_scaler_from_args(args) -> StandardScaler:
+    """The static scaler a trained run used, recovered from its saved args.
+
+    ``args.scaler`` (pickled into hparams.yaml) is the combined scaler whose
+    dynamic block is an identity (see lightning_module's docstring); its
+    ``static_pos`` entries are exactly the fitted static scaler. Assign the
+    result to ``args.static_scaler`` to make a rebuilt dataset reuse it.
+    """
+    pos = list(args.static_pos)
+    sc = StandardScaler()
+    sc.mean_ = np.asarray(args.scaler.mean_, dtype=float)[pos]
+    sc.scale_ = np.asarray(args.scaler.scale_, dtype=float)[pos]
+    sc.var_ = sc.scale_ ** 2
+    sc.n_features_in_ = len(pos)
+    return sc
 
 
 class Dataset_GEMS(Dataset):
@@ -305,6 +341,22 @@ class Dataset_GEMS(Dataset):
         # don't condition on any forecast (synthetic or real). Implies
         # forecast_in_mark is also a no-op.
         self.use_forecasts = bool(getattr(args, "use_forecasts", True))
+        # WHICH weather variables are forecast (yaml: forecast_vars), a subset
+        # of FORECAST_VARS, always laid out in that order. The default, both,
+        # is the layout every existing run trained with. ["precip"] makes a
+        # model whose only known-future weather is precipitation -- the one a
+        # forecast source without evaporation (ECMWF's open-data ensemble)
+        # can drive.
+        requested = list(getattr(args, "forecast_vars", None) or FORECAST_VARS)
+        unknown = set(requested) - set(FORECAST_VARS)
+        if unknown or not requested:
+            raise ValueError(f"forecast_vars must be a non-empty subset of "
+                             f"{list(FORECAST_VARS)}; got {requested}")
+        self.forecast_vars = [v for v in FORECAST_VARS if v in requested]
+        # The forecast columns in the data; none without use_forecasts.
+        self._fc_cols = ([FORECAST_VARS[v][0] for v in self.forecast_vars]
+                         if self.use_forecasts else [])
+        self._n_fc = len(self._fc_cols)
         # Convenience: the only places that split forecast cols out of
         # seq_x are gated on this. With use_forecasts=False there are no
         # forecast cols at all, so forecast_in_mark is silently ignored.
@@ -321,11 +373,12 @@ class Dataset_GEMS(Dataset):
         # full horizon.
         if (self.use_forecasts and not self.forecast_in_mark
                 and self.seq_len < self.pred_len):
-            warning(
+            warnings.warn(
                 "seq_len < pred_len with shift-mode forecasts in seq_x: the "
                 "encoder window cannot contain measured future weather for the "
                 "whole horizon, and real-forecast ensembles collapse to zero "
-                "spread. Use forecast_in_mark: true for short encoders."
+                "spread. Use forecast_in_mark: true for short encoders.",
+                stacklevel=2,
             )
 
         if self.set_type == 0:
@@ -396,6 +449,13 @@ class Dataset_GEMS(Dataset):
         self._sources = [self._normalize_source(s) for s in sources]
 
         self.diff = getattr(args, "diff", False)
+        # Last date read from every dynamic CSV. The default is the cutoff all
+        # trained runs saw (weather data ran out there); inference on newer
+        # records overrides it via args.data_end.
+        self.data_end = getattr(args, "data_end", None) or "2026-04-30"
+        # Column order of data_x, recorded while the wells are read so the
+        # scaling loop can address columns by NAME instead of by position.
+        self._data_cols: list[str] | None = None
         self._init_extra()
         self.__read_data__()
 
@@ -414,7 +474,7 @@ class Dataset_GEMS(Dataset):
         # The forecast cols live in data_forecast / x_mark when
         # forecast_in_mark is set; with use_forecasts=False they don't
         # exist at all - either way they don't appear in seq_x.
-        n_dynamic_seq_x = n_dynamic_total - (2 if self._mark_forecast_cols else 0)
+        n_dynamic_seq_x = n_dynamic_total - (self._n_fc if self._mark_forecast_cols else 0)
         n_static = self.scaler_static.mean_.shape[0]
         self.scaler.mean_ = np.concat([np.zeros(n_dynamic_seq_x), self.scaler_static.mean_])
         self.scaler.scale_ = np.concat([np.ones(n_dynamic_seq_x), self.scaler_static.scale_])
@@ -429,9 +489,9 @@ class Dataset_GEMS(Dataset):
         args.static_pos = self.static_pos
         # Hint for models that size their known-feature embeddings off
         # ``get_known_len(embed, freq) + known_len_extra``: in
-        # forecast_in_mark mode there are 2 additional known features
-        # (evap_pred + precip_pred) appended to x_mark.
-        args.known_len_extra = 2 if self._mark_forecast_cols else 0
+        # forecast_in_mark mode there is one additional known feature per
+        # forecast column (evap_pred / precip_pred) appended to x_mark.
+        args.known_len_extra = self._n_fc if self._mark_forecast_cols else 0
 
     # Subclass hook: set up extra state before __read_data__ runs.
     def _init_extra(self) -> None:
@@ -500,18 +560,19 @@ class Dataset_GEMS(Dataset):
         """
         if not self.use_forecasts:
             return df_raw
-        for col in (evap_col, precip_col):
+        source = {"evap": evap_col, "precip": precip_col}
+        for v in self.forecast_vars:
+            col = source[v]
             if col not in df_raw.columns:
                 raise ValueError(
                     f"Missing forecast source column '{col}' in {list(df_raw.columns)}"
                 )
-        if self.forecast_in_mark:
-            df_raw["evaporation_pred"] = df_raw[evap_col]
-            df_raw["precipitation_pred"] = df_raw[precip_col]
-        else:
-            ext = self.ext_forecast_length
-            df_raw["evaporation_pred"] = df_raw[evap_col].shift(-ext).fillna(df_raw[evap_col])
-            df_raw["precipitation_pred"] = df_raw[precip_col].shift(-ext).fillna(df_raw[precip_col])
+            pred_col = FORECAST_VARS[v][0]
+            if self.forecast_in_mark:
+                df_raw[pred_col] = df_raw[col]
+            else:
+                ext = self.ext_forecast_length
+                df_raw[pred_col] = df_raw[col].shift(-ext).fillna(df_raw[col])
         return df_raw
 
     def _window_starts(self, df_raw: pd.DataFrame, max_s_end=None) -> list[int]:
@@ -530,6 +591,39 @@ class Dataset_GEMS(Dataset):
         if max_s_end is not None:
             upper = min(upper, max(0, int(max_s_end) - self.seq_len + 1))
         return list(range(upper))
+
+    def _fit_static_scaler(self, static_train: pd.DataFrame) -> StandardScaler:
+        """Fit the static scaler on the encoded statics of every loaded well --
+        unless ``args.static_scaler`` is set (see
+        :func:`static_scaler_from_args`). Evaluation sets that pool in wells a
+        run never trained on, or load only a few wells, must reuse the run's
+        own scaler: refitting on a different well set moves every static
+        input the model sees."""
+        saved = getattr(self.args, "static_scaler", None)
+        if saved is None:
+            return StandardScaler().fit(static_train.values)
+        if saved.mean_.shape[0] != static_train.shape[1]:
+            raise ValueError(
+                f"args.static_scaler has {saved.mean_.shape[0]} columns but the "
+                f"dataset built {static_train.shape[1]} "
+                f"({list(static_train.columns)}). The static column config "
+                "(exclude_static_cols / extra_static_cols) no longer matches "
+                "the run."
+            )
+        return saved
+
+    def _read_well(self, src: dict, ts_id: str) -> pd.DataFrame:
+        """Hook: one well's raw daily frame (date index, one column per CSV
+        column). The base class reads the per-well CSV; subclasses can hand
+        in frames built elsewhere, e.g. in memory from a database."""
+        return pd.read_csv(os.path.join(src["root_path"], src["data_path"], f"{ts_id}.csv"),
+                           index_col=0)
+
+    def _extend_horizon(self, df_raw: pd.DataFrame, src: dict) -> pd.DataFrame:
+        """Hook: called on each well's split slice before the forecast cols are
+        filled. Subclasses append future rows here to forecast past the
+        record's end; the base class leaves the slice as is."""
+        return df_raw
 
     # ------------------------------------------------------------------
     # Data loading
@@ -551,8 +645,9 @@ class Dataset_GEMS(Dataset):
         """
         cache = getattr(self.args, "_gems_cache", None)
         if cache is None:
-            cache = {"static": {}, "well": {}, "forecast": {}}
+            cache = {"static": {}, "well": {}, "forecast": {}, "daily_fc": {}}
             self.args._gems_cache = cache
+        cache.setdefault("daily_fc", {})
         return cache
 
     @staticmethod
@@ -634,8 +729,21 @@ class Dataset_GEMS(Dataset):
         lon_lat_pieces: list[pd.DataFrame] = []
         ts_lists: list[list[str]] = []
         self._ts_id_to_src: dict[str, dict] = {}
+        # ts_id -> its per-well cache key (also the key of its daily
+        # forecast-source series in the "daily_fc" cache bucket).
+        self._well_keys: dict[str, tuple] = {}
+        # Sources whose static rows are cut down to the listed wells (yaml/args:
+        # restrict_statics_to_wells, a list of id prefixes). The encoders are
+        # fit on EVERY static row, so pooling a whole foreign table into an
+        # evaluation set mints classes the run never saw and shifts the codes
+        # of those it did -- dropping the offending wells from `wells` alone
+        # leaves their rows in the fit.
+        restrict = set(getattr(self.args, "restrict_statics_to_wells", None) or ())
         for src in self._sources:
             sdf, ll, tids = self._load_source_static(src)
+            if src["id_prefix"] in restrict and self.wells is not None:
+                sdf = sdf[sdf.index.isin(self.wells)]
+                ll = ll[ll.index.isin(self.wells)]
             static_pieces.append(sdf)
             lon_lat_pieces.append(ll)
             ts_lists.append(tids)
@@ -661,7 +769,7 @@ class Dataset_GEMS(Dataset):
         all_ts_ids = [tid for tids in ts_lists for tid in tids]
         valid_train_mws = [m for m in all_ts_ids if m in static_df.index]
         static_train = static_df.loc[valid_train_mws]
-        self.scaler_static = StandardScaler().fit(static_train.values)
+        self.scaler_static = self._fit_static_scaler(static_train)
         static_df = pd.DataFrame(
             self.scaler_static.transform(static_df),
             columns=static_df.columns,
@@ -713,18 +821,20 @@ class Dataset_GEMS(Dataset):
                 tuple(sorted((src.get("rename") or {}).items())),
                 tuple(sorted((src.get("unit_scale") or {}).items())),
                 tuple(src.get("drop_cols") or ()),
+                self.data_end,
             )
+            self._well_keys[ts_id] = well_key
             if well_key in well_cache:
                 cached = well_cache[well_key]
                 if cached is None:
                     continue
                 df_raw = cached.copy()
             else:
-                df_raw = pd.read_csv(
-                    os.path.join(src["root_path"], src["data_path"], f"{ts_id}.csv"),
-                    index_col=0,
-                )
-                df_raw = df_raw[:"2026-04-30"]#TODO remove once weather data is available
+                df_raw = self._read_well(src, ts_id)
+                # Sliced on the raw string index, before parsing, exactly as
+                # the trained runs were (for "...+00:00" stamps the end day
+                # itself is excluded).
+                df_raw = df_raw[:self.data_end]
 
                 df_raw.index = pd.to_datetime(df_raw.index, utc=True).tz_localize(None).normalize()
                 df_raw.index.name = "date"
@@ -759,6 +869,20 @@ class Dataset_GEMS(Dataset):
                 for col, factor in (src.get("unit_scale") or {}).items():
                     if col in df_raw.columns:
                         df_raw[col] = df_raw[col] * factor
+
+                # The DAILY observed forecast-source columns, kept before the
+                # resample: Dataset_GEMS_Forecast fills the days of the first
+                # horizon bin that precede a forecast's issuance with them.
+                # Compact on purpose (start date + contiguous float32 array
+                # per variable, ~150 MB for all of GEMS-GER).
+                if self.use_forecasts:
+                    source = {"evap": src["evap_col"], "precip": src["precip_col"]}
+                    daily = df_raw.set_index("date")
+                    daily = daily[~daily.index.duplicated()]
+                    days = pd.date_range(daily.index.min(), daily.index.max(), freq="D")
+                    self._gems_cache()["daily_fc"][well_key] = (days[0], {
+                        v: daily[col].reindex(days).to_numpy(np.float32)
+                        for v, col in source.items() if col in daily.columns})
 
                 # Optional resampling (this source's accumulated_cols
                 # decide which columns sum vs. mean).
@@ -808,6 +932,7 @@ class Dataset_GEMS(Dataset):
                 else:
                     df_raw = df_raw.iloc[val_cut:]
             df_raw = df_raw.reset_index(drop=True)
+            df_raw = self._extend_horizon(df_raw, src)
 
             lon = self._lon_lat.loc[ts_id, "lon"] if ts_id in self._lon_lat.index else None
             lat = self._lon_lat.loc[ts_id, "lat"] if ts_id in self._lon_lat.index else None
@@ -816,15 +941,13 @@ class Dataset_GEMS(Dataset):
                 evap_col=src["evap_col"], precip_col=src["precip_col"],
             )
 
-            # Per-source dynamic_cols filter; the two forecast cols stay
-            # at the end so Dataset_GEMS_Forecast can address them via -2/-1.
+            # Per-source dynamic_cols filter; the forecast cols stay at the
+            # end so Dataset_GEMS_Forecast can address them from the back.
             # When use_forecasts=False they're absent and we don't append
             # them either.
             dyn = src.get("dynamic_cols")
             if dyn is not None:
-                forecast_cols = (
-                    ["evaporation_pred", "precipitation_pred"] if self.use_forecasts else []
-                )
+                forecast_cols = list(self._fc_cols)
                 dyn_keep = [c for c in dyn
                             if c in df_raw.columns and c != "date" and c not in forecast_cols]
                 keep_cols = ["date"] + dyn_keep + forecast_cols
@@ -844,6 +967,15 @@ class Dataset_GEMS(Dataset):
 
             cols = list(df_raw.columns)
             cols.remove("date")
+            # The forecast columns MUST stay last: the scaling loop peels
+            # them off positionally (`scaled[:, -n_fc:]`). Differencing appends
+            # `<col>_d1` after them, which silently handed the decoder the
+            # FUTURE FIRST DIFFERENCE OF THE TARGET as a known-future covariate
+            # -- i.e. the answer. Reorder so the invariant the split relies on
+            # actually holds, and record the order for the name-based split
+            # below.
+            fc_cols = [c for c in self._fc_cols if c in cols]
+            cols = [c for c in cols if c not in fc_cols] + fc_cols
             df_raw = df_raw[["date", *cols]]
 
             if self.features in {"M", "MS"}:
@@ -898,12 +1030,13 @@ class Dataset_GEMS(Dataset):
             )
             window_starts = self._window_starts(df_raw, max_s_end=max_s_end)
             if window_starts:
-                # When forecast_in_mark is on, the two forecast cols (always
-                # at indices -2, -1 after the dynamic_cols reorder) will be
-                # peeled off after scaling and stored in ``data_forecast``;
+                # When forecast_in_mark is on, the forecast cols (always the
+                # last n_fc after the dynamic_cols reorder) will be peeled off
+                # after scaling and stored in ``data_forecast``;
                 # width_dynamic reflects what ends up in seq_x.
                 width_full = df_data.values.shape[1]
-                width_dyn = width_full - (2 if self._mark_forecast_cols else 0)
+                width_dyn = width_full - (self._n_fc if self._mark_forecast_cols else 0)
+                self._data_cols = list(df_data.columns)
                 self.well_data[ts_id] = {
                     "data_x": df_data.values, #TODO hier direkt normalisierte werte reinschreiben
                     "data_stamp": data_stamp,
@@ -919,12 +1052,31 @@ class Dataset_GEMS(Dataset):
 
         for ts_id in self.mw_list:
             scaled = self.dynamic_scalers[ts_id].transform(self.well_data[ts_id]["data_x"])
+            if self.diff and self._data_cols is not None:
+                # Force every `_d1` column onto its BASE column's scale, with
+                # zero mean. The undifferencing the model has to perform is
+                # `level = base + cumsum(diffs)`, which only holds under a
+                # linear transform if both sides share one scale:
+                #   (L - m)/s = (base - m)/s + sum(d)/s
+                # A separately fitted scaler gives the diff its own mean and
+                # std, and the sum would then be in the wrong units -- silently,
+                # because the numbers still look reasonable. forecastlib avoids
+                # this by undifferencing AFTER inverse_transform; GEMS keeps
+                # everything per-well scaled, so the coupling has to happen here.
+                for j, c in enumerate(self._data_cols):
+                    if not c.endswith("_d1"):
+                        continue
+                    base = self._data_cols.index(c[:-3])
+                    sc = self.dynamic_scalers[ts_id]
+                    scaled[:, j] = (self.well_data[ts_id]["data_x"][:, j]
+                                    / sc.scale_[base])
             if self._mark_forecast_cols:
-                # Split: first N-2 cols stay in seq_x, last 2 go into
+                # Split: the forecast cols (the last n_fc) go into
                 # data_forecast and get folded onto seq_x_mark / seq_y_mark
-                # in __getitem__.
-                self.well_data[ts_id]["data_x"] = torch.tensor(scaled[:, :-2], dtype=torch.float32)
-                self.well_data[ts_id]["data_forecast"] = torch.tensor(scaled[:, -2:], dtype=torch.float32)
+                # in __getitem__; the rest stay in seq_x.
+                n = self._n_fc
+                self.well_data[ts_id]["data_x"] = torch.tensor(scaled[:, :-n], dtype=torch.float32)
+                self.well_data[ts_id]["data_forecast"] = torch.tensor(scaled[:, -n:], dtype=torch.float32)
             else:
                 self.well_data[ts_id]["data_x"] = torch.tensor(scaled, dtype=torch.float32)
 
@@ -1064,10 +1216,11 @@ class Dataset_GEMS_Forecast(Dataset_GEMS):
                 stacklevel=2,
             )
         self.forecast_dir = Path(forecast_dir)
-        self._evap_fc_da: xr.DataArray | None = None
-        self._precip_fc_da: xr.DataArray | None = None
+        # Per forecast variable (keys of FORECAST_VARS, in self.forecast_vars
+        # order): the lazily opened netcdf array and its daily increments.
+        self._fc_da: dict[str, xr.DataArray] = {}
+        self._fc_daily: dict[str, torch.Tensor] = {}
         self._issuance_dates: pd.DatetimeIndex | None = None
-        self._days_until_monday: np.ndarray | None = None
         super().__init__(*args, **kwargs)
         # Without forecast columns there is nothing to inject, so the class
         # degrades to a WINDOWS-ONLY set: the same issuance-anchored windows
@@ -1126,43 +1279,19 @@ class Dataset_GEMS_Forecast(Dataset_GEMS):
         # tensors, issuance dates, lat/lon coords) is split-independent
         # and identical across the train/val/test instances built by
         # ``CustomDataModule.setup``. Cache it on the shared args object
-        # so the val/test instances skip the (~1.6 GB) load + diff +
+        # so the val/test instances skip the netcdf load + diff +
         # Monday-snap step.
         fc_cache = self._gems_cache()["forecast"]
-        cache_key = (str(self.forecast_dir), self.resample)
+        cache_key = self._forecast_cache_key()
         hit = fc_cache.get(cache_key)
         if hit is not None:
-            self._evap_fc_da = hit["evap_fc_da"]
-            self._precip_fc_da = hit["precip_fc_da"]
+            self._fc_da = hit["fc_da"]
             self._issuance_dates = hit["issuance_dates"]
-            self._evap_daily = hit["evap_daily"]
-            self._precip_daily = hit["precip_daily"]
-            self._days_until_monday = hit.get("days_until_monday")
+            self._fc_daily = hit["fc_daily"]
             self._fc_lats = hit["fc_lats"]
             self._fc_lons = hit["fc_lons"]
             return
 
-        self._evap_fc_da = self._load_forecast_da("evaporation")
-        self._precip_fc_da = self._load_forecast_da("total_precipitation")
-        ref = pd.to_datetime(self._evap_fc_da.forecast_reference_time.values).normalize()
-
-        # Dim order from the netcdf: (number, ref, period, lat, lon).
-        # Cumulative-since-R -> daily increments along the period axis.
-        evap_arr = np.diff(self._evap_fc_da.values, axis=2, prepend=0.0)
-        precip_arr = np.diff(self._precip_fc_da.values, axis=2, prepend=0.0)
-
-        # Weekly mode: compute per-issuance offsets so any issuance day (not
-        # just Monday) can be aligned to W-MON bins at getitem time.
-        # ``days_until_monday[i]`` = number of forecast days from R+1 up to
-        # and including the following Monday = size of the first (possibly
-        # partial) W-MON bin:
-        #   Monday   → 7  (full week, identical to original behaviour)
-        #   Tuesday  → 6, Wednesday → 5, …, Sunday → 1
-        # Subsequent bins are always complete 7-day chunks.
-        # The daily arrays are kept as-is; no Monday-only filter is applied,
-        # so monthly ECMWF forecasts (1st of each month, any weekday) are
-        # all preserved.
-        days_until_monday = None
         if self.resample is not None:
             rule = "W-MON" if str(self.resample).upper() == "W" else self.resample
             if rule != "W-MON":
@@ -1170,25 +1299,79 @@ class Dataset_GEMS_Forecast(Dataset_GEMS):
                     f"Dataset_GEMS_Forecast only supports Monday-anchored weekly "
                     f"resampling (W or W-MON); got {self.resample!r}."
                 )
-            days_until_monday = ((6 - ref.dayofweek) % 7 + 1).to_numpy().astype(int)
+        # Only the lead days a window can reach are read: pred_len bins, plus
+        # one day because a window whose origin row IS the issuance day starts
+        # its horizon at daily value 1 (see _horizon_offset). Slicing from lead
+        # 0 keeps the cumulative-to-daily diff below exact. An 8-week model
+        # reads 57 of the 215 days; a 30-week one 211.
+        n_days = self._bin_days * self.pred_len + 1
+        lead = {"forecast_period": slice(0, n_days)}
+        # Only the forecast variables the model uses are read (a
+        # windows-only set, use_forecasts=False, still needs one for the
+        # issuance dates and the NaN mask).
+        self._fc_da = {v: self._forecast_subset(
+                           self._load_forecast_da(FORECAST_VARS[v][1])).isel(lead)
+                       for v in self.forecast_vars}
+        first = self._fc_da[self.forecast_vars[0]]
+        ref = pd.to_datetime(first.forecast_reference_time.values).normalize()
+
+        # Dim order from the netcdf: (number, ref, period, lat, lon).
+        # Cumulative-since-R -> daily increments along the period axis. The
+        # prepended zeros carry the array's own dtype: a bare 0.0 promotes the
+        # float32 data to float64, which doubled the peak (1.7 GB per variable
+        # for the full horizon) only to be cast back below. The difference of
+        # two float32 values is exact in float64, so float32 arithmetic gives
+        # the identical correctly-rounded result.
+        self._fc_daily = {v: torch.from_numpy(self._daily_increments(da.values))
+                          for v, da in self._fc_da.items()}
 
         self._issuance_dates = pd.DatetimeIndex(ref)
-        self._days_until_monday = days_until_monday
-        self._evap_daily = torch.tensor(evap_arr, dtype=torch.float32)
-        self._precip_daily = torch.tensor(precip_arr, dtype=torch.float32)
-        self._fc_lats = self._evap_fc_da.latitude.values
-        self._fc_lons = self._evap_fc_da.longitude.values
+        self._fc_lats = first.latitude.values
+        self._fc_lons = first.longitude.values
 
         fc_cache[cache_key] = {
-            "evap_fc_da":        self._evap_fc_da,
-            "precip_fc_da":      self._precip_fc_da,
+            "fc_da":             self._fc_da,
             "issuance_dates":    self._issuance_dates,
-            "evap_daily":        self._evap_daily,
-            "precip_daily":      self._precip_daily,
-            "days_until_monday": self._days_until_monday,
+            "fc_daily":          self._fc_daily,
             "fc_lats":           self._fc_lats,
             "fc_lons":           self._fc_lons,
         }
+
+    @property
+    def _bin_days(self) -> int:
+        """Days per row: 7 for the W-MON resample, 1 for daily data."""
+        return 7 if self.resample is not None else 1
+
+    def _horizon_offset(self, origin: pd.Timestamp, R: pd.Timestamp) -> int:
+        """Index into an issuance's daily forecast values of the first horizon
+        day (the day after the window's origin row).
+
+        Daily value 0 is day R ITSELF: the first period is lead 24 h, i.e. the
+        accumulation from R 00z to R+1 00z (checked against ERA5: r = 0.85 on
+        day R, 0.24 / 0.15 on the neighbours). A row labelled with R (a Monday
+        issuance, W-MON bins) already contains day R, so its horizon starts at
+        value 1; a midweek issuance gives a negative offset -- the first bin
+        starts before R, and those days are taken from observations.
+        """
+        return int((origin + pd.Timedelta(days=1) - R).days)
+
+    @staticmethod
+    def _daily_increments(cum: np.ndarray) -> np.ndarray:
+        """Accumulated-since-issuance -> per-day values along the lead axis,
+        in float32."""
+        cum = np.asarray(cum, dtype=np.float32)
+        return np.diff(cum, axis=2, prepend=np.zeros_like(cum[:, :, :1]))
+
+    def _forecast_cache_key(self) -> tuple:
+        # pred_len sets how many lead days are read (see _init_extra).
+        return (str(self.forecast_dir), self.resample, self.pred_len,
+                tuple(self.forecast_vars))
+
+    def _forecast_subset(self, da: xr.DataArray) -> xr.DataArray:
+        """Hook: restrict the (still lazy) forecast array before it is read.
+        The base class keeps the whole grid; subclasses serving a few wells
+        select only their cells."""
+        return da
 
     def _nearest_grid(self, lon: float, lat: float) -> tuple[int, int]:
         lat_idx = int(np.argmin(np.abs(self._fc_lats - lat)))
@@ -1196,36 +1379,34 @@ class Dataset_GEMS_Forecast(Dataset_GEMS):
         return lat_idx, lon_idx
 
     def _get_forecast_tensors(
-        self, m_idx: int, R_idx: int, lat_idx: int, lon_idx: int
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return ``(raw_evap, raw_precip)`` of length ``pred_len`` for one
-        ``(member, issuance, grid-cell)`` triple.
+        self, m_idx: int, R_idx: int, lat_idx: int, lon_idx: int,
+        offset: int, pre_obs: list[float] | None,
+    ) -> list[torch.Tensor]:
+        """Return one raw series of length ``pred_len`` per forecast variable
+        (``self.forecast_vars`` order) for one ``(member, issuance,
+        grid-cell)`` triple: the forecast summed over each horizon row's days.
 
-        Daily mode: slice the first ``pred_len`` daily increments directly.
-        Weekly mode: aggregate daily increments into W-MON-aligned bins using
-        the per-issuance offset stored in ``_days_until_monday``.  The first
-        bin spans ``k`` days from R+1 through the following Monday; subsequent
-        bins are full 7-day chunks.  This keeps every issuance (e.g. monthly
-        forecasts issued on any weekday) rather than discarding non-Mondays.
+        *offset* (``_horizon_offset``) places the first horizon day in the
+        issuance's daily values. Horizon days before the issuance (negative
+        offset, first bin only) are the observed sums *pre_obs*; without
+        them the first bin is scaled up from its forecast days instead.
         """
-        if self.resample is None:
-            return (
-                self._evap_daily[m_idx, R_idx, :self.pred_len, lat_idx, lon_idx],
-                self._precip_daily[m_idx, R_idx, :self.pred_len, lat_idx, lon_idx],
-            )
-
-        k = int(self._days_until_monday[R_idx])
-        e_day = self._evap_daily[m_idx, R_idx, :, lat_idx, lon_idx]
-        p_day = self._precip_daily[m_idx, R_idx, :, lat_idx, lon_idx]
-        raw_e = torch.empty(self.pred_len, dtype=e_day.dtype)
-        raw_p = torch.empty(self.pred_len, dtype=p_day.dtype)
-        raw_e[0] = e_day[:k].sum()
-        raw_p[0] = p_day[:k].sum()
-        if self.pred_len > 1:
-            n_tail = (self.pred_len - 1) * 7
-            raw_e[1:] = e_day[k:k + n_tail].reshape(self.pred_len - 1, 7).sum(1)
-            raw_p[1:] = p_day[k:k + n_tail].reshape(self.pred_len - 1, 7).sum(1)
-        return raw_e, raw_p
+        b, P = self._bin_days, self.pred_len
+        out = []
+        for i, v in enumerate(self.forecast_vars):
+            day = self._fc_daily[v][m_idx, R_idx, :, lat_idx, lon_idx]
+            if offset >= 0:
+                seg = day[offset:offset + b * P]
+            else:
+                seg = torch.cat([torch.zeros(-offset, dtype=day.dtype), day[:b * P + offset]])
+            raw = seg.reshape(P, b).sum(1)
+            if offset < 0:
+                if pre_obs is not None:
+                    raw[0] = raw[0] + pre_obs[i]
+                else:
+                    raw[0] = raw[0] * b / (b + offset)
+            out.append(raw)
+        return out
 
     # ------------------------------------------------------------------
     # Overrides: build per-sample (s_begin, R_idx, m_idx) triples after the
@@ -1233,31 +1414,26 @@ class Dataset_GEMS_Forecast(Dataset_GEMS):
     # ------------------------------------------------------------------
     def __read_data__(self):
         super().__read_data__()
-        # _evap_daily is always at daily resolution (in weekly mode the
-        # per-issuance W-MON alignment is done lazily in _get_forecast_tensors).
-        n_period = int(self._evap_daily.shape[2])
-        if self.resample:
-            # Worst case (Monday issuance): pred_len full 7-day bins.
-            n_days_needed = self.pred_len * 7
-            if n_days_needed > n_period:
-                raise ValueError(
-                    f"pred_len={self.pred_len} weekly steps needs {n_days_needed} "
-                    f"daily forecast periods; only {n_period} available."
-                )
-        elif self.pred_len > n_period:
+        # _fc_daily is always at daily resolution; the alignment to the
+        # horizon rows is done per window (_horizon_offset).
+        n_period = int(next(iter(self._fc_daily.values())).shape[2])
+        # Worst case (origin row on the issuance day): one extra day.
+        n_check = self._bin_days * self.pred_len + 1
+        if n_check > n_period:
             raise ValueError(
-                f"pred_len={self.pred_len} exceeds available forecast horizon "
-                f"({n_period} days)."
+                f"pred_len={self.pred_len} rows of {self._bin_days} day(s) need "
+                f"{n_check} daily forecast periods; only {n_period} available."
             )
 
         issuance_np = self._issuance_dates.values.astype("datetime64[ns]")
-        # NaN validity mask: for weekly mode check pred_len * 7 daily steps
-        # (worst case = Monday issuance); for daily mode check pred_len steps.
+        daily_obs = self._gems_cache()["daily_fc"]
+        n_no_obs = 0
+        # NaN validity mask over every daily value a window can reach.
         # Shape: (n_ens, n_ref, n_lat, n_lon).
-        n_check = self.pred_len * 7 if self.resample else self.pred_len
-        evap_head = self._evap_daily[:, :, :n_check]
-        precip_head = self._precip_daily[:, :, :n_check]
-        nan_mask = torch.isnan(evap_head).any(dim=2) | torch.isnan(precip_head).any(dim=2)
+        nan_mask = None
+        for daily in self._fc_daily.values():
+            m = torch.isnan(daily[:, :, :n_check]).any(dim=2)
+            nan_mask = m if nan_mask is None else nan_mask | m
 
         new_mw_list: list[str] = []
         new_cutoffs = [0]
@@ -1285,12 +1461,17 @@ class Dataset_GEMS_Forecast(Dataset_GEMS):
             # Find all (s_begin, R_idx, m_idx) triples yielding valid windows
             # with non-NaN forecasts at this grid cell. We snap issuance R to
             # the most recent row date <= R (the last W-MON anchor on or before
-            # the issuance). That row becomes s_end - 1 (the last encoder step).
-            # The per-issuance _days_until_monday offset in _get_forecast_tensors
-            # then aligns the daily ECMWF values to the correct W-MON bins.
+            # the issuance). That row becomes s_end - 1 (the last encoder step);
+            # _horizon_offset then aligns the daily ECMWF values to the rows
+            # after it.
             dates = df.index.values.astype("datetime64[ns]")
             valid_cell = ~nan_mask[:, :, lat_idx, lon_idx].numpy()  # (ens, ref)
             windows: list[tuple[int, int, int]] = []
+            offsets: dict[int, int] = {}
+            pre_obs: dict[int, list[float] | None] = {}
+            b = self._bin_days
+            step = np.timedelta64(b, "D")
+            obs = daily_obs.get(self._well_keys.get(ts_id))
             for R_idx, R in enumerate(issuance_np):
                 rows = np.where(dates <= R)[0]
                 if len(rows) == 0:
@@ -1303,6 +1484,29 @@ class Dataset_GEMS_Forecast(Dataset_GEMS):
                 # issuance row, so require s_end = row_idx + 1 <= max_s_end.
                 if max_s_end is not None and (row_idx + 1) > max_s_end:
                     continue
+                # The forecast is binned onto consecutive rows; a well with a
+                # missing row in the horizon (weeks dropped for a GWL gap)
+                # cannot be aligned, and used to be silently misaligned.
+                horizon = dates[row_idx:row_idx + self.pred_len + 1]
+                if not (np.diff(horizon) == step).all():
+                    continue
+                origin, R_ts = pd.Timestamp(dates[row_idx]), pd.Timestamp(R)
+                offset = self._horizon_offset(origin, R_ts)
+                if offset <= -b:        # the origin row is a full row or more before R
+                    continue
+                offsets[R_idx] = offset
+                pre_obs[R_idx] = None
+                if offset < 0 and obs is not None:
+                    # Observed sums of the horizon days before the issuance:
+                    # (origin, R), i.e. the first -offset days after origin.
+                    start, series = obs
+                    i0 = (origin + pd.Timedelta(days=1) - start).days
+                    vals = [series[v][i0:i0 - offset] if v in series else np.array([])
+                            for v in self.forecast_vars]
+                    if all(len(x) == -offset and np.isfinite(x).all() for x in vals):
+                        pre_obs[R_idx] = [float(x.sum()) for x in vals]
+                if offset < 0 and pre_obs[R_idx] is None:
+                    n_no_obs += 1
                 # Members without padded NaN at this grid cell. In windows-only
                 # mode (use_forecasts=False) nothing is injected, so all members
                 # would produce byte-identical samples -- keep one. The member
@@ -1320,17 +1524,17 @@ class Dataset_GEMS_Forecast(Dataset_GEMS):
                 data["window_starts"] = windows
                 data["lat_idx"] = lat_idx
                 data["lon_idx"] = lon_idx
+                data["fc_offset"] = offsets
+                data["fc_pre_obs"] = pre_obs
                 if self.use_forecasts:
-                    # The last two dynamic columns ARE evaporation_pred /
-                    # precipitation_pred only while use_forecasts is on; without
-                    # them [-2]/[-1] would silently pick two unrelated weather
+                    # The last n_fc dynamic columns ARE the forecast columns
+                    # only while use_forecasts is on; without them the back
+                    # of the scaler would silently pick unrelated weather
                     # columns and hand them out as forecast scalers.
-                    data["scaler_evap"] = (float(sc.mean_[-2]), float(sc.scale_[-2]))
-                    data["scaler_precip"] = (float(sc.mean_[-1]), float(sc.scale_[-1]))
+                    n = self._n_fc
+                    data["scaler_fc"] = [(float(sc.mean_[j]), float(sc.scale_[j]))
+                                         for j in range(-n, 0)]
                 new_mw_list.append(ts_id)
-                #vergleich = self._precip_fc_da.sel(forecast_reference_time="2022-01-01",number=0).values
-                #pd.DataFrame(np.diff(vergleich,axis=0,prepend=0)[:,lat_idx,lon_idx]).describe()
-                #data["data_x_raw"]["precipitation_pred"]["2022-01-01":][:225].describe()
 
                 new_cutoffs.append(new_cutoffs[-1] + len(windows))
 
@@ -1339,6 +1543,11 @@ class Dataset_GEMS_Forecast(Dataset_GEMS):
 
         self.mw_list = new_mw_list
         self.cutoffs = new_cutoffs
+        if n_no_obs and self.INJECT_FORECASTS:
+            warnings.warn(
+                f"{n_no_obs} (well, issuance) windows start midweek without observed "
+                "daily weather for the days before the issuance; their first bin is "
+                "scaled up from the forecast days instead.", stacklevel=2)
 
     def perfect_view(self):
         """A no-injection, member-collapsed view of this forecast set.
@@ -1415,11 +1624,11 @@ class Dataset_GEMS_Forecast(Dataset_GEMS):
             fc_y = data["data_forecast"][r_begin:r_end].clone()
             if self.INJECT_FORECASTS:
                 lat_idx, lon_idx = data["lat_idx"], data["lon_idx"]
-                raw_e, raw_p = self._get_forecast_tensors(m_idx, R_idx, lat_idx, lon_idx)
-                em, es = data["scaler_evap"]
-                pm, ps = data["scaler_precip"]
-                fc_y[self.label_len:self.label_len + self.pred_len, 0] = (raw_e - em) / es
-                fc_y[self.label_len:self.label_len + self.pred_len, 1] = (raw_p - pm) / ps
+                raws = self._get_forecast_tensors(m_idx, R_idx, lat_idx, lon_idx,
+                                                  data["fc_offset"][R_idx],
+                                                  data["fc_pre_obs"][R_idx])
+                for i, (raw, (mean, scale)) in enumerate(zip(raws, data["scaler_fc"], strict=True)):
+                    fc_y[self.label_len:self.label_len + self.pred_len, i] = (raw - mean) / scale
             seq_y_mark = torch.cat([data["data_stamp"][r_begin:r_end], fc_y], dim=-1)
         else:
             seq_x = seq_x.clone()
@@ -1428,11 +1637,13 @@ class Dataset_GEMS_Forecast(Dataset_GEMS):
             forecast_start_idx = self.seq_len - self.pred_len
             if forecast_start_idx >= 0 and self.INJECT_FORECASTS:
                 lat_idx, lon_idx = data["lat_idx"], data["lon_idx"]
-                raw_e, raw_p = self._get_forecast_tensors(m_idx, R_idx, lat_idx, lon_idx)
-                em, es = data["scaler_evap"]
-                pm, ps = data["scaler_precip"]
-                seq_x[forecast_start_idx:forecast_start_idx + self.pred_len, -2] = (raw_e - em) / es
-                seq_x[forecast_start_idx:forecast_start_idx + self.pred_len, -1] = (raw_p - pm) / ps
+                raws = self._get_forecast_tensors(m_idx, R_idx, lat_idx, lon_idx,
+                                                  data["fc_offset"][R_idx],
+                                                  data["fc_pre_obs"][R_idx])
+                n = len(raws)
+                for i, (raw, (mean, scale)) in enumerate(zip(raws, data["scaler_fc"], strict=True)):
+                    seq_x[forecast_start_idx:forecast_start_idx + self.pred_len, i - n] = \
+                        (raw - mean) / scale
 
         if self.diff:
             if self.features == "M":
@@ -1821,6 +2032,77 @@ def _build_ger_hus_sources(args):
     return [ger_src, hus_src]
 
 
+def _build_dk_hus_sources(args):
+    """DK + Husum source dicts -- the pairing that was missing.
+
+    Husum was harmonized ONTO the DK/ERA5 schema by husum_harmonize.py, so this
+    is the closest of the three combinations, not the exotic one: every column a
+    DK run trains on has a Husum counterpart, and Husum's categorical statics
+    are a subset of Denmark's (checked: no value occurs in Husum that DK does
+    not have), so fitting the encoders on the union leaves the DK training
+    encoding unchanged.
+
+    It did not exist because the transfer story ran GER -> Husum; a DK-trained
+    model scored on Husum simply had no class to be built from, and
+    build_husum_eval_set fell through to its GER branch.
+    """
+    dk_root = getattr(args, "gems_dk_root", None) or getattr(
+        args, "root_path", "dataset/denmark_data")
+    hus_root = getattr(args, "gems_hus_root", "dataset/groundwater/husum")
+    dk_cols = (getattr(args, "dynamic_cols_dk", None)
+               or getattr(args, "dynamic_cols", None))
+    hus_cols = getattr(args, "dynamic_cols_hus", None) or dk_cols
+
+    if hus_cols:
+        missing = [c for c in hus_cols if c not in HUS_DYNAMIC_CANONICAL]
+        if missing:
+            raise ValueError(
+                f"Husum source cannot supply dynamic_cols {missing} "
+                f"(available: {sorted(HUS_DYNAMIC_CANONICAL)})."
+            )
+
+    dk_src = dict(_DK_KW, root_path=dk_root,
+                  data_path=getattr(args, "gems_dk_data", None)
+                  or getattr(args, "data_path", "dynamic"),
+                  dynamic_cols=dk_cols)
+    hus_src = dict(_HUS_KW, root_path=hus_root,
+                   data_path=getattr(args, "gems_hus_data", "dynamic"),
+                   dynamic_cols=hus_cols)
+    return [dk_src, hus_src]
+
+
+class _Dataset_GEMS_DK_HUS:
+    """Joint DK + Husum (no real forecasts)."""
+
+    def __new__(cls, *, args, **kw):
+        sources = _build_dk_hus_sources(args)
+        return Dataset_GEMS_Combined(
+            args, sources=sources, **{**_shared_combined_kwargs(args), **kw}
+        )
+
+
+class _Dataset_GEMS_DK_HUS_Forecast:
+    """Joint DK + Husum with real ECMWF forecasts on val/test only.
+
+    Mirrors _Dataset_GEMS_GER_HUS_Forecast: with every HUS_* well in
+    ``args.holdout_wells`` the train pass only fits their per-well scalers and
+    the test split carries their full series, i.e. zero-shot DK -> Husum.
+    """
+
+    def __new__(cls, *, args, flag, **kw):
+        sources = _build_dk_hus_sources(args)
+        shared = _shared_combined_kwargs(args)
+        if flag == "train":
+            return Dataset_GEMS_Combined(args, sources=sources, flag=flag,
+                                         **{**shared, **kw})
+        forecast_dir = getattr(args, "forecast_dir",
+                               "dataset/denmark_data/ecmwf_forecast")
+        return Dataset_GEMS_Forecast(
+            args, sources=sources, forecast_dir=forecast_dir, flag=flag,
+            **{**shared, **kw},
+        )
+
+
 class _Dataset_GEMS_GER_HUS:
     """Joint GER + Husum (no real forecasts). Encoders / static scaler fit
     on the union of both sources."""
@@ -1913,6 +2195,8 @@ DATASET_MODES = {
     "hus_forecast": _Dataset_GEMS_HUS_Forecast,
     "combined": _Dataset_GEMS_DK_GER,
     "combined_forecast": _Dataset_GEMS_DK_GER_Forecast,
+    "dk_hus": _Dataset_GEMS_DK_HUS,
+    "dk_hus_forecast": _Dataset_GEMS_DK_HUS_Forecast,
     "ger_hus": _Dataset_GEMS_GER_HUS,
     "ger_hus_forecast": _Dataset_GEMS_GER_HUS_Forecast,
     "combined_hus": _Dataset_GEMS_DK_GER_HUS,

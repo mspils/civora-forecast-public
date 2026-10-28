@@ -61,3 +61,5 @@ WORKDIR /workspaces/gems-dk
 RUN useradd -m vscode
 
 USER vscode
+# mount point for the per-container venv volume; must exist so the volume inherits vscode ownership
+RUN mkdir -p /home/vscode/uv

@@ -1,0 +1,206 @@
+# GER / GER+DK / DK, each trained FOUR TIMES -- run-to-run spread.
+#
+# Every skill number on the poster comes from a single training run, so nothing
+# so far says whether a gap between two training sets is larger than the gap
+# between two runs of the SAME training set. On Husum at week 13 the reported
+# spread between GER and GER+DK is 0.354 pooled NSE; if repeated runs of one
+# config vary by that much, the comparison carries no weight. This config
+# produces the four repeats per set that turn that into a measurable claim.
+#
+# ONE ARM ONLY: pinball + per_var, the arm the poster reports throughout
+# (poster/explore.ARM). The other three arms answer a different question and
+# would quadruple the queue for nothing.
+#
+# WHY A SEPARATE FILE rather than itr: 4 on the three existing configs.
+# `itr` repeats inside one log_dir and Lightning numbers the repeats
+# version_1, version_2, ... -- which would land directly on top of the
+# identities the whole evaluation is keyed by. `ger_transfer_pinball_per_var
+# _version_1` is already a real run and is THE model most poster figures use.
+# New directories keep the existing run_ids untouched, and
+# poster/explore._derive reads `trained_on` from args.data rather than from the
+# config name, so the repeats sort themselves into GER / GER+DK / DK without
+# any change to the loader.
+#
+# HOW THE REPEATS DIFFER: gemsdk_main calls seed_everything(43) once per
+# combination and then loops `itr` times, so each repeat starts from the RNG
+# state the previous one left. They differ in weight init and batch order, not
+# in data or split -- which is exactly the spread being measured. It is NOT a
+# seed sweep: repeat 1 of a set reproduces what a single-itr run of the same
+# config would have produced.
+#
+# ONE FILE FOR THREE SOURCES is possible because the three configs it replaces
+# differ in almost nothing: verified, the only defaults that differ are
+# root_path, log_dir, model_id and which of dynamic_cols_dk / dynamic_cols_ger
+# is present. Both column lists are set below -- the 15 canonical names are
+# byte-identical across all three -- and the unused one is simply ignored by
+# the single-source modes. Everything else (seq_len 31, pred_len 30,
+# min_length 100, holdout 0.1/42, forecast_in_mark, the model hyperparameters)
+# was already shared.
+#
+#   python gemsdk_main.py --yaml configs/poster/gemsdk_tft_repeats.yaml --gpu N
+#
+# 3 sets x 4 repeats = 12 trainings, sequential. Use --skip N to resume after
+# an interruption: it skips the first N COMBINATION GROUPS, not individual
+# repeats, so --skip 1 drops all four GER runs.
+#
+# Evaluating them afterwards (the run dirs, not a --target glob, since these
+# config names are not in eval_batch's globs):
+#   python poster/eval_batch.py --target husum --device cuda:N --run-dirs \
+#       logs/poster/{ger_transfer,combined_weekly,dk_local}_rep/pinball_per_var/*/lightning_logs/version_*
+#   ... and the same with --perfect, and with --target dk.
+defaults:
+  model_id: gemsdk_tft_repeats      # overridden per group below
+  model: TemporalFusionTransformer
+
+  # THE KNOB THIS FILE EXISTS FOR. Four trainings per combination, each landing
+  # in its own version_N under the group's log_dir.
+  itr: 4
+
+  seq_len: 31
+  label_len: 8
+  log_dir: logs/poster/repeats      # overridden per arm below
+
+  num_workers: 10
+  train_epochs: 50
+  batch_size: 512
+  patience: 3
+  learning_rate: 0.0001
+  loss: MSE                          # overridden per arm
+  lradj: cosine
+
+  data: GEMSDK                       # placeholder; gemsdk_main sets it per mode
+  root_path: dataset/GEMS-GER_data   # overridden per group
+  data_path: dynamic
+
+  # Set for BOTH sources so one defaults block serves all three modes. In `ger`
+  # mode the dk keys are unused, in `dk` mode the ger keys are, and `combined`
+  # uses all four. Harmless either way; the alternative is three near-identical
+  # files that drift apart.
+  gems_dk_root:  dataset/denmark_data
+  gems_dk_data:  dynamic
+  gems_ger_root: dataset/GEMS-GER_data
+  gems_ger_data: dynamic
+
+  target: GWL
+  date_col: date
+  features: MS
+  freq: W
+  diff: false
+
+  # gems-ger is already weekly-on-Mondays, so this is a no-op there; DK is
+  # daily and is downsampled onto the same Monday anchor the real-forecast
+  # variant requires.
+  resample: W
+
+  # Forecasts as known-future covariates, as in every other poster run: the
+  # forecast columns ride on x_mark, so known_len_extra is 2 and the per_var
+  # arm has something to embed.
+  forecast_in_mark: true
+  ext_forecast_length: 30
+  forecast_dir: dataset/denmark_data/ecmwf_forecast
+
+  # The 15-column transferable set, identical for both sources (evap_ref
+  # dropped at the GER source, DK-only surface_runoff_sum excluded). Listed
+  # explicitly to keep GWL_flag -- a quality flag, not a covariate -- out.
+  dynamic_cols_dk: &dyn_cols
+    - GWL
+    - pr
+    - tas
+    - tasmax
+    - tasmin
+    - hurs
+    - evap_pot
+    - evap_act
+    - soil_moist
+    - soil_temp
+    - sro
+    - ssro
+    - sdwe
+    - sm
+    - sf
+  dynamic_cols_ger: *dyn_cols
+
+  # Floor on per-well length in WEEKS (~2 yr). MUST stay explicit: without it
+  # dataset.py derives ~610 weeks, which silently drops every Danish well and
+  # turns the combined run into a GER-only one.
+  min_length: 100
+
+  # Same fraction and seed as the runs these repeat, so they hold out the same
+  # wells and remain comparable to them. Applied per source in combined mode.
+  holdout_fraction: 0.1
+  holdout_seed: 42
+
+  train_ratio: 0.7
+  val_ratio: 0.2
+
+  decomp_type: series_decomp
+  checkpoints: ./checkpoints/
+
+  des: Exp
+  task_name: long_term_forecast
+
+  expand: 2
+  d_conv: 4
+  top_k: 5
+  num_kernels: 6
+  d_model: 64
+  n_heads: 8
+  e_layers: 2
+  d_layers: 1
+  d_ff: 256
+  moving_avg: 13
+  factor: 3
+  distil: true
+  dropout: 0.1
+  embed: timeF
+  activation: gelu
+  channel_independence: 1
+  decomp_method: moving_avg
+  use_norm: 1
+  down_sampling_layers: 0
+  down_sampling_window: 1
+  down_sampling_method: avg
+  seg_len: 16
+  p_hidden_dims:
+    - 128
+    - 128
+  p_hidden_layers: 2
+  augmentation_ratio: 0
+
+# One group per training set. log_dir must stay exactly two levels under
+# logs/poster (<config>/<arm>), because gemsdk_main appends the data dir and
+# poster/explore._run_dirs globs */*/*/lightning_logs -- a third level would
+# make these runs invisible to the loader.
+combinations:
+  - seq_len: [31]
+    pred_len: [30]
+    dataset_mode: [ger]
+    root_path: [dataset/GEMS-GER_data]
+    arms:
+      - loss: pinball
+        quantiles: [0.1, 0.5, 0.9]
+        known_embed: per_var
+        model_id: gemsdk_tft_ger_transfer_rep
+        log_dir: logs/poster/ger_transfer_rep/pinball_per_var
+
+  - seq_len: [31]
+    pred_len: [30]
+    dataset_mode: [combined]
+    root_path: [dataset/denmark_data]
+    arms:
+      - loss: pinball
+        quantiles: [0.1, 0.5, 0.9]
+        known_embed: per_var
+        model_id: gemsdk_tft_combined_weekly_rep
+        log_dir: logs/poster/combined_weekly_rep/pinball_per_var
+
+  - seq_len: [31]
+    pred_len: [30]
+    dataset_mode: [dk]
+    root_path: [dataset/denmark_data]
+    arms:
+      - loss: pinball
+        quantiles: [0.1, 0.5, 0.9]
+        known_embed: per_var
+        model_id: gemsdk_tft_dk_local_rep
+        log_dir: logs/poster/dk_local_rep/pinball_per_var

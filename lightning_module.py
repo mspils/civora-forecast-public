@@ -74,6 +74,30 @@ class LightningModule_GEMS(CustomLightningModule):
         outputs = outputs[:, -self.args.pred_len:, self.target_idx]
         batch_y = batch_y[:, -self.args.pred_len:, self.base_idx]
 
+        if self.diff and not self.diff_comb:
+            # Undifference: the model predicts first differences (target_idx
+            # points at `<target>_d1`), the metrics want levels, and batch_y is
+            # already sliced at base_idx, i.e. the level.
+            #
+            # The parent does this AFTER inverse_transform, because in general
+            # the level and the difference carry different scalers and adding a
+            # cumulative sum of one onto the other would mix units. This class
+            # deliberately stays in per-well scaled space (see the module
+            # docstring), so the identity has to hold THERE -- which it does,
+            # because dataset.py now fits every `_d1` column on its base
+            # column's scale with zero mean. Verified on a built dataset:
+            # level_z = base_z + cumsum(diff_z) to 5e-07 over 145 steps.
+            x_base = batch_x[:, -1, self.base_idx][:, None]
+            if outputs.ndim == 4:      # [B, pred_len, n_targets, n_quantiles]
+                # Cumulate per quantile, BEFORE the median is picked below.
+                # Caveat inherited from the parent: the cumulative sum of a
+                # per-step quantile is the quantile of the sum only if the step
+                # errors are perfectly rank-correlated, so these bands are an
+                # upper bound on the true width.
+                outputs = x_base.unsqueeze(-1) + outputs.cumsum(axis=1)
+            else:
+                outputs = x_base + outputs.cumsum(axis=1)
+
         if self.quantiles is None:
             return batch_x, outputs, batch_y
 
@@ -92,6 +116,27 @@ class LightningModule_GEMS(CustomLightningModule):
         if self.return_quantiles:
             return batch_x, point, batch_y, outputs
         return batch_x, point, batch_y
+
+
+def level_index(model) -> int:
+    """The data column whose per-well scaler maps ``predict_step`` output
+    back to metres.
+
+    ``predict_step`` always returns LEVELS in the level column's z-space:
+    ``batch_y`` is sliced at ``base_idx``, and a diff model's differences are
+    integrated onto the last observed level there. So the un-scaling must use
+    ``base_idx`` -- which forecastlib sets equal to ``target_idx`` for every
+    non-diff run. Using ``target_idx`` instead picked the ``<target>_d1``
+    scaler for diff runs: observed and predicted levels both came out near
+    zero and every error metric in metres was shrunk by
+    scale(diff) / scale(level) per well (about 6x on HUS_beo02).
+    """
+    idx = model.base_idx
+    if hasattr(idx, "__len__"):
+        if len(idx) != 1:
+            raise ValueError(f"Per-well un-scaling assumes a single target column; got {list(idx)}")
+        idx = idx[0]
+    return int(idx)
 
 
 def predict_per_member(model, dataset, batch_size=None, num_workers=0, wells=None,
@@ -224,9 +269,7 @@ def predict_per_member(model, dataset, batch_size=None, num_workers=0, wells=Non
     # Per-well un-scale (target's original units) and collect per-sample
     # (ts_id, origin, member) triples in the same order ``well_walk``
     # (and the Subset-wrapped DataLoader) emits them.
-    target_idx = model.target_idx
-    if hasattr(target_idx, "__len__"):
-        target_idx = int(target_idx[0])
+    target_idx = level_index(model)
     issuance_np = pd.to_datetime(dataset._issuance_dates).to_numpy()
 
     ts_ids_per_sample: list[str] = []

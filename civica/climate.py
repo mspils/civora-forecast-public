@@ -102,8 +102,9 @@ class Era5Backend:
 
     name = "era5"
 
-    def __init__(self, era5_dir=paths.DK_ERA5_DIR):
+    def __init__(self, era5_dir=paths.DK_ERA5_DIR, zarr_path=None):
         self.dir = era5_dir
+        self.zarr_path = zarr_path
         self._loaded = False
 
     def _load(self) -> None:
@@ -111,7 +112,18 @@ class Era5Backend:
             return
         import xarray as xr
 
+        from preprocessing_scripts.era5_zarr import ZARR_PATH, open_era5
+
+        # The Zarr store (preprocessing_scripts/era5_zarr.py: the yearly CDS +
+        # monthly ARCO files, kept current by the civica_forecasting service)
+        # when it exists; the same values where both have data, reaching ~1
+        # week before today. Otherwise the yearly netcdf files as before.
+        store = self.zarr_path or ZARR_PATH
+        era5 = open_era5(store) if store.exists() else None
+
         def stack(var: str):
+            if era5 is not None:
+                return era5[var].load()
             files = sorted(glob.glob(str(self.dir / f"era5_*_{var}.nc")))
             if not files:
                 raise FileNotFoundError(f"no ERA5 files for {var} in {self.dir}")
