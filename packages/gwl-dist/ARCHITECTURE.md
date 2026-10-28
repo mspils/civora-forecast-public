@@ -1,4 +1,4 @@
-# `civica/` — code map and control flow
+# gwl-dist (`civica`) — code map and control flow
 
 Companion to `README.md`. That file says *what the package concludes*; this one
 says *how it is put together and what runs when*.
@@ -333,19 +333,19 @@ warning.
 ## 10. Tests
 
 ```bash
-python -m pytest tests/civica/ -q      # 70 tests
+python -m pytest packages/gwl-dist/tests -q      # 70 tests
 ```
 
-`tests/civica/test_dist.py` (35) is the load-bearing set: densities integrate to
+`tests/test_dist.py` (35) is the load-bearing set: densities integrate to
 1, `icdf` inverts `cdf`, numpy and torch agree to 1e-9, the grid CRPS matches the
 closed form to +0.003%, the Jacobian contributes zero gradient, `affine_map`
 round-trips, and every family is cross-validated **against scipy** where scipy has
 it — rather than against itself.
 
-`tests/civica/test_models.py` (8) pins the save/restore round-trip the persisted
+`tests/test_models.py` (8) pins the save/restore round-trip the persisted
 production model depends on, and that the manifest detects a changed case table.
 
-`tests/civica/test_heads.py` (27) pins the head contracts: an untrained head
+`tests/test_heads.py` (27) pins the head contracts: an untrained head
 reproduces the pooled shape, quantile crossings are exactly zero, extreme raw
 outputs stay finite, masked losses ignore padding, and `gradcheck` passes in
 float64.

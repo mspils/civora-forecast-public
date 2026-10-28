@@ -24,7 +24,7 @@ from civica import config, paths
 
 def _common(p: argparse.ArgumentParser) -> None:
     p.add_argument("--yaml", type=Path, default=paths.CONFIG_DEFAULT,
-                   help="config file (default: configs/civica/distribution.yaml)")
+                   help="config file (default: packages/gwl-dist/configs/distribution.yaml)")
     p.add_argument("--force", action="store_true", help="rebuild cached artefacts")
     p.add_argument("--quiet", action="store_true", help="no progress bars")
 

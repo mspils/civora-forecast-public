@@ -8,7 +8,7 @@ later.
 |---|---|
 | [packages/gwl-data](packages/gwl-data/README.md) | data layer: downloads, harmonisation, QC, ERA5/ECMWF weather, and `gwl_data.paths` (where `dataset/` and `logs/` are) |
 | [packages/gwl-forecast](packages/gwl-forecast/README.md) | GWL forecasting and transfer evaluation (TFT etc. on forecastlib), pastas baselines |
-| [civica/](civica/README.md) | long-run GWL distributions from short records |
+| [packages/gwl-dist](packages/gwl-dist/README.md) | long-run GWL distributions from short records (import name `civica`) |
 | [civica_forecasting/](civica_forecasting/README.md) | weekly forecasts and dashboard for selected wells |
 | [poster/](poster/PLAN.md) | the finished Husum forecasting poster |
 

@@ -1,4 +1,4 @@
-"""Typed config, loaded from ``configs/civica/distribution.yaml``.
+"""Typed config, loaded from ``configs/distribution.yaml`` in this package.
 
 Frozen dataclasses rather than a dict so a typo in the YAML is a ``TypeError``
 at load time and not a silently-defaulted hyperparameter three hours into a

@@ -10,8 +10,10 @@ from pathlib import Path
 
 from gwl_data import paths as _shared
 
-# Repo root: this file is <root>/civica/paths.py.
-ROOT = Path(__file__).resolve().parent.parent
+#: Project root (holds dataset/ and logs/); paths are reported relative to it.
+ROOT = _shared.DATA_ROOT.parent
+#: This package's folder: src/civica/../..
+PACKAGE_ROOT = Path(__file__).resolve().parents[2]
 
 # --- inputs (read-only) ----------------------------------------------------
 DK_DIR = _shared.DK_ROOT
@@ -36,7 +38,7 @@ GER_STATIC_CSV = GER_DIR / "static" / "static_features_MW_1toMW_3207.csv"
 DATA = DK_DIR / "civica"
 LOGS = _shared.LOGS_ROOT / "civica_dist"
 
-CONFIG_DEFAULT = ROOT / "configs" / "civica" / "distribution.yaml"
+CONFIG_DEFAULT = PACKAGE_ROOT / "configs" / "distribution.yaml"
 
 SOURCES = ("dk", "ger")
 VARIANTS = ("dk_daily", "dk_weekly", "ger_weekly", "dkger_weekly")

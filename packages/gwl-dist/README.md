@@ -1,4 +1,4 @@
-# `civica/` — long-run distributions from short records
+# gwl-dist (`civica`) — long-run distributions from short records
 
 **The question.** Five groundwater sensors in Odense were installed
 2025-11-05..20 and have run to 2026-06-09 — about seven months. What is the
@@ -24,8 +24,10 @@ the well actually did. Two routes, both trained and compared on identical folds:
   trained by NLL against the well's observed values; plus a quantile head trained
   by pinball loss. **CRPS is tracked for every head, always.**
 
-This package is unrelated to the repo-root `README.md`,
-which belongs to the time-series *forecasting* project.
+Nothing here forecasts; forecasting lives in `gwl-forecast` and the civica
+dashboard. The distribution is named `gwl-dist`, but the import name stays
+`civica`: the saved models in `logs/civica_dist/` are pickles that refer to
+`civica.models...`.
 
 ---
 
@@ -59,8 +61,9 @@ scoreboard, the target predictions and the figures.
 
 | where | what |
 |---|---|
-| `civica/` | all code, including `config.py` and `paths.py` |
-| `configs/civica/distribution.yaml` | the config |
+| `src/civica/` | all code, including `config.py` and `paths.py` |
+| `configs/distribution.yaml` | the config |
+| `tests/` | the test suite |
 | `dataset/denmark_data/civica/` | prepared data (parquet) |
 | `logs/civica_dist/` | **generated output only** — checkpoints, scoreboard, figures |
 
@@ -270,7 +273,7 @@ it gives median error **−0.008 m** and 90% coverage of **0.889**.
 ## Testing
 
 ```bash
-python -m pytest tests/civica/ -q      # 70 tests
+python -m pytest packages/gwl-dist/tests -q      # 70 tests
 ```
 
 `dist.py` and `scoring.py` are tested first and hardest, because everything
