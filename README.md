@@ -12,6 +12,10 @@ later.
 | [apps/civica-dashboard](apps/civica-dashboard/README.md) | weekly forecasts, alerts and a dashboard for selected wells (import name `civica_forecasting`) |
 | [studies/poster](studies/poster/PLAN.md) | the finished Husum forecasting poster (archive: scripts, configs, results) |
 
+Each package keeps its notebooks in its own `notebooks/` folder. A notebook's first
+cell switches to the project root, so the relative paths in it work. Notebooks that
+no longer run are in [archive/](archive/README.md).
+
 Dependencies point downwards only: the dashboard and the poster use
 `gwl-forecast`, which uses `gwl-data`; `civica` uses `gwl-data` only.
 
