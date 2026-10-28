@@ -36,10 +36,8 @@ persists it; `report` loads that rather than retraining.
 part of the filename because a matched-footprint case set and a mixed one are
 different training problems and must not overwrite each other.
 
-**Two output roots, and the separation is enforced.** Prepared data goes to
-`dataset/denmark_data/civica/`; run output to `logs/civica_dist/`. `paths.py`
-raises at import if any output path resolves inside `logs/civica/`, which belongs
-to the older `thresholds/` package.
+**Two output roots.** Prepared data goes to `dataset/denmark_data/civica/`;
+run output to `logs/civica_dist/`.
 
 ---
 
@@ -49,7 +47,7 @@ to the older `thresholds/` package.
 
 | file | role |
 |---|---|
-| `paths.py` | Every artefact path, in one place. Owns the `TAG` convention (`tag()` / `pool_variant()`) and the assertion that nothing writes into `thresholds/`'s output. |
+| `paths.py` | Every artefact path, in one place. Owns the `TAG` convention (`tag()` / `pool_variant()`). |
 | `config.py` | Frozen nested dataclasses + YAML loader. A typo in the YAML is a `TypeError` at load time, not a silently-defaulted hyperparameter. `Config.hash()` fingerprints a run. |
 | `__main__.py` | The four subcommands. Thin — each one loads config, calls into the library, prints a table. |
 
@@ -316,19 +314,18 @@ rate, metre conversion — is computed from `icdf` alone.
 These are checks rather than conventions — each one raises or drops rather than
 warning.
 
-1. **No output under `logs/civica/`** — `paths._assert_disjoint()` at import.
-2. **Broken/leaky/GER-only features raise** — `statics.check_allowed()`,
+1. **Broken/leaky/GER-only features raise** — `statics.check_allowed()`,
    `features.check_not_banned()`.
-3. **Predictions from a different case table are dropped, not merged** —
+2. **Predictions from a different case table are dropped, not merged** —
    `registry.write_predictions()` compares a `case_fingerprint`. Case ids are
    renumbered from zero on every rebuild, so without this two builds silently
    combine into one incomparable scoreboard. *(A missing fingerprint means
    "unknown", which is kept with a warning — treating it as "mismatched" once
    deleted ten models' results.)* The same check guards the saved production
    model via its `manifest.json`.
-4. **The quantile head cannot produce crossing quantiles** — cumulative-softplus
+3. **The quantile head cannot produce crossing quantiles** — cumulative-softplus
    parameterisation, asserted at exactly 0 in the tests.
-5. **Padding never reaches a metric** — every reduction in `scoring.py` takes an
+4. **Padding never reaches a metric** — every reduction in `scoring.py` takes an
    optional mask, tested against poisoned padding.
 
 ---

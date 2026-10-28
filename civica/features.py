@@ -20,10 +20,10 @@ sampling regime a stub is in, so it can learn how large a correction that regime
 needs. Withholding them would force one average correction across regimes, which
 is precisely the failure mode a season-only correction shows.
 
-**One departure from the earlier `thresholds/ml.py` feature set:**
-``log_iqr_stub_m`` -- the stub's amplitude in metres -- is included. That module
-banned absolute mean *and* scale on the grounds that either lets a model key on
-well identity. The ban is right for the **mean**, which is a borehole datum and
+**The stub's scale is a feature, its level is not:**
+``log_iqr_stub_m`` -- the stub's amplitude in metres -- is included. Banning
+absolute mean *and* scale, on the grounds that either lets a model key on well
+identity, is right for the **mean**, which is a borehole datum and
 is not predictable from site descriptors. It is wrong for the **scale**, which
 is an amplitude and is comparable across wells: the correlation between
 ``log(IQR_full/IQR_stub)`` and ``log(IQR_stub)`` is about -0.53, so this is the
