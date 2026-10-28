@@ -1,7 +1,7 @@
 # DK + GER combined, weekly (Monday-anchored), TemporalFusionTransformer.
 # DK is downsampled to weekly to match GER's native cadence. Sub-source
 # kwargs (file pattern, static schema, evap/precip columns, CRS) come
-# from the bundles in gemsdk_main.py; this config only carries the
+# from the bundles in gwl-train; this config only carries the
 # settings that are uniform across both halves.
 #
 # Dynamic feature widths must match across sources to feed one model:
@@ -9,7 +9,7 @@
 # columns each; the 2 forecast columns are added on top by the dataset and,
 # under forecast_in_mark, split back out of seq_x onto x_mark.
 #
-#   python gemsdk_main.py --yaml configs/gemsdk_tft_combined_weekly.yaml
+#   gwl-train --yaml configs/poster/gemsdk_tft_combined_weekly.yaml
 defaults:
   model_id: gemsdk_tft_combined_weekly
   model: TemporalFusionTransformer
@@ -49,7 +49,7 @@ defaults:
   #
   # This config previously ran in shift mode (no forecast_in_mark) with
   # seq_len = pred_len = ext_forecast_length = 31, which tiles the horizon
-  # exactly and so never tripped the seq_len < pred_len guard in dataset.py.
+  # exactly and so never tripped the seq_len < pred_len guard in gwl_forecast.data.
   # It was self-consistent, but wrong for a TFT: in shift mode the weather
   # forecast enters as an OBSERVED past variable, so the model's known/future
   # branch carries nothing but the 2 time columns -- future_vsn selects over
@@ -89,7 +89,7 @@ defaults:
   dynamic_cols_ger: *dyn_cols
 
   # Floor on per-well length in WEEKS. MUST be set explicitly here.
-  # Without it dataset.py derives "long enough that the SMALLEST split holds one
+  # Without it gwl_forecast.data derives "long enough that the SMALLEST split holds one
   # full window": ceil((seq_len 31 + pred_len 30) / 0.1) = 610 weeks ~ 11.7 yr.
   # The Danish records run 2022-05..2026-06 -- 52..506 weeks, median 142 -- so
   # every single one of the 474 DK wells was silently dropped and this "combined"

@@ -9,7 +9,7 @@
 # Horizons are in WEEKS, chosen to match the DK daily config (~7 months):
 #   seq_len 13/31 wk  ~= DK 90/215 d;  pred_len 30 wk ~= DK 215 d.
 #
-#   python gemsdk_main.py --yaml configs/gemsdk_tft_ger_transfer.yaml
+#   gwl-train --yaml configs/poster/gemsdk_tft_ger_transfer.yaml
 defaults:
   model_id: gemsdk_tft_ger_transfer
   model: TemporalFusionTransformer
@@ -61,7 +61,7 @@ defaults:
   # Same data, different inductive bias. Runs trained before this change are not
   # comparable to these -- that is why poster/results and logs/poster were cleared.
   #
-  # NOTE: known_len_extra is NOT set here on purpose - dataset.py derives it
+  # NOTE: known_len_extra is NOT set here on purpose - gwl_forecast.data derives it
   # from forecast_in_mark (=2) and overwrites any yaml value. 'fused' requires
   # known_len_extra > 0, i.e. forecast_in_mark: true.
 

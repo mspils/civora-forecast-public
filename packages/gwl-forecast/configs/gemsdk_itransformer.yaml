@@ -1,4 +1,4 @@
-# python gemsdk_main.py --yaml configs/gemsdk_itransformer.yaml --skip 0
+# gwl-train --yaml packages/gwl-forecast/configs/gemsdk_itransformer.yaml --skip 0
 defaults:
   model_id: gemsdk_itransformer
   model: iTransformer

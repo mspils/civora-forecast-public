@@ -24,7 +24,7 @@ from forecastlib.utils.quantile import (
 from lightning.pytorch.callbacks import Callback, TQDMProgressBar
 from torch.utils.data import DataLoader
 
-from lightning_module import level_index
+from gwl_forecast.module import level_index
 
 
 class GemsGerCallback(Callback):
@@ -38,7 +38,7 @@ class GemsGerCallback(Callback):
          targets come back in *per-well z-scored* space - LightningModule_GEMS
          skips the misleading parent inverse_transform. This callback
          undoes the per-well scaling using ``dataset.dynamic_scalers``
-         at the level column (``lightning_module.level_index``) before
+         at the level column (``gwl_forecast.module.level_index``) before
          computing metrics, so numbers are in the target's original units
          (meters of GWL).
       3. Logs aggregate metrics ``{subset}_{metric}`` and per-well
@@ -493,7 +493,7 @@ class GemsGerCallback(Callback):
     def on_fit_end(self, trainer, pl_module) -> None:
         # Reload the best checkpoint (not the in-memory last-epoch weights) and
         # score it. The heavy lifting lives in ``evaluate`` so the same pass can
-        # be re-run post-hoc on a saved run (see eval_trial.py).
+        # be re-run post-hoc on a saved run (see gwl-eval-trial).
         eval_trainer = self._build_eval_trainer(trainer)
         model = self._load_model_from_disk(trainer, pl_module)
         self.evaluate(

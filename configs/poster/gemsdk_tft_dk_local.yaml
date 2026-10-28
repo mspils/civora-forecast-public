@@ -18,7 +18,7 @@
 # them trained on.
 #
 # SCORE ALL THREE WITH:
-#   python transfer_eval.py --run-dir <run> --dk
+#   gwl-transfer-eval --run-dir <run> --dk
 # which defaults its targets to dk_eval_targets(): the 47 sampled wells minus
 # the 2 whose CORINE classes never occur in Germany (those would corrupt a
 # GER-trained model's LabelEncoders). 45 targets, of which ~33 are long enough
@@ -42,7 +42,7 @@
 #    R9 would confound "less data" with "different hyperparameters", which is
 #    exactly what this comparison must not do.
 #
-#   python gemsdk_main.py --yaml configs/poster/gemsdk_tft_dk_local.yaml
+#   gwl-train --yaml configs/poster/gemsdk_tft_dk_local.yaml
 defaults:
   model_id: gemsdk_tft_dk_local
   model: TemporalFusionTransformer
@@ -77,7 +77,7 @@ defaults:
   #
   # This config previously ran in shift mode (no forecast_in_mark) with
   # seq_len = pred_len = ext_forecast_length = 31, which tiles the horizon
-  # exactly and so never tripped the seq_len < pred_len guard in dataset.py.
+  # exactly and so never tripped the seq_len < pred_len guard in gwl_forecast.data.
   # It was self-consistent, but wrong for a TFT: in shift mode the weather
   # forecast enters as an OBSERVED past variable, so the model's known/future
   # branch carries nothing but the 2 time columns -- future_vsn selects over
@@ -113,7 +113,7 @@ defaults:
     - sf
 
   # Floor on per-well length in WEEKS. MUST be set explicitly here.
-  # Without it dataset.py derives "long enough that the SMALLEST split holds one
+  # Without it gwl_forecast.data derives "long enough that the SMALLEST split holds one
   # full window": ceil((seq_len 31 + pred_len 30) / 0.1) = 610 weeks ~ 11.7 yr.
   # The Danish records run 2022-05..2026-06 -- 52..506 weeks, median 142 -- so
   # every single one of the 474 DK wells was silently dropped and this "combined"

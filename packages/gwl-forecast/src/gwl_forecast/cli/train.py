@@ -10,9 +10,9 @@ from lightning.pytorch.callbacks import EarlyStopping, ModelCheckpoint
 from lightning.pytorch.loggers import TensorBoardLogger
 from tqdm import tqdm
 
-from callbacks import GemsGerCallback
-from dataset import DATASET_MODES, make_real_forecast_factory, sample_holdout
-from lightning_module import LightningModule_GEMS
+from gwl_forecast.callbacks import GemsGerCallback
+from gwl_forecast.data import DATASET_MODES, make_real_forecast_factory, sample_holdout
+from gwl_forecast.module import LightningModule_GEMS
 
 MONITOR = "val_loss"
 PREFERED_GPU = 1

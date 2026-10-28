@@ -13,7 +13,7 @@
 # Pick a well by editing the `wells` line in the relevant combination.
 # Splits remain chronological within the well, so no cross-time leakage.
 #
-#   python gemsdk_main.py --yaml configs/gemsdk_tft_single_well.yaml
+#   gwl-train --yaml packages/gwl-forecast/configs/gemsdk_tft_single_well.yaml
 defaults:
   model_id: gemsdk_tft_single_well
   model: TemporalFusionTransformer

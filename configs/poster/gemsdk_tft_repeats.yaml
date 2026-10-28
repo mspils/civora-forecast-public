@@ -37,7 +37,7 @@
 # min_length 100, holdout 0.1/42, forecast_in_mark, the model hyperparameters)
 # was already shared.
 #
-#   python gemsdk_main.py --yaml configs/poster/gemsdk_tft_repeats.yaml --gpu N
+#   gwl-train --yaml configs/poster/gemsdk_tft_repeats.yaml --gpu N
 #
 # 3 sets x 4 repeats = 12 trainings, sequential. Use --skip N to resume after
 # an interruption: it skips the first N COMBINATION GROUPS, not individual
@@ -121,7 +121,7 @@ defaults:
   dynamic_cols_ger: *dyn_cols
 
   # Floor on per-well length in WEEKS (~2 yr). MUST stay explicit: without it
-  # dataset.py derives ~610 weeks, which silently drops every Danish well and
+  # gwl_forecast.data derives ~610 weeks, which silently drops every Danish well and
   # turns the combined run into a GER-only one.
   min_length: 100
 

@@ -1,11 +1,11 @@
 # DK only, weekly (Monday-anchored), TemporalFusionTransformer.
 # Daily DK data is downsampled to weekly: precipitation/evaporation/runoff/
 # snow sums are summed; everything else averaged (see _DK_ACCUMULATED in
-# gemsdk_main.py). Real forecasts use the same weekly bins (daily ECMWF
+# gwl-train). Real forecasts use the same weekly bins (daily ECMWF
 # increments summed over Monday-anchored 7-day windows, restricted to
 # Monday issuances).
 #
-#   python gemsdk_main.py --yaml configs/gemsdk_tft_dk_weekly.yaml
+#   gwl-train --yaml packages/gwl-forecast/configs/gemsdk_tft_dk_weekly.yaml
 defaults:
   model_id: gemsdk_tft_dk_weekly
   model: TemporalFusionTransformer

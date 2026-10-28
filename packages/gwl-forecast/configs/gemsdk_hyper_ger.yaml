@@ -1,6 +1,6 @@
 # Optuna HPO over a single gems source (DK daily OR GER weekly).
 #
-#   python main_hyper.py --yaml configs/gemsdk_hyper.yaml --trials 60
+#   gwl-hyper --yaml packages/gwl-forecast/configs/gemsdk_hyper_ger.yaml --trials 60
 #
 # Switching source: toggle the SOURCE SELECT block below - comment the active
 # source, uncomment the other. GER is sampled weekly and DK daily, so the
@@ -8,7 +8,7 @@
 # weekly horizons are chosen to match the daily ones (~7 months):
 #   seq_len 31 wk ~= 90 d ... 215 d;  pred_len 30 wk ~= 215 d.
 #
-# How this differs from a gemsdk_main.py config:
+# How this differs from a gwl-train config:
 #   * `models:` is the candidate list TPE samples from (one architecture per
 #     trial); each model's architecture hyperparameters are sampled in its own
 #     namespace, and the study-wide MedianPruner prunes weak trials of any model

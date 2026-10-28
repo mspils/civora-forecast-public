@@ -2,8 +2,8 @@
 
 Typical workflow::
 
-    from transfer_eval import build_forecast_set, predict_well, ensemble_to_series
-    from plot_forecasts import plot_well_forecasts, plot_issuance_detail
+    from gwl_forecast.evaluation import build_forecast_set, predict_well, ensemble_to_series
+    from gwl_forecast.plotting import plot_well_forecasts, plot_issuance_detail
 
     dataset = build_forecast_set(run_dir, full_series=True)
     raw     = predict_well(model, "DK_42", dataset=dataset)

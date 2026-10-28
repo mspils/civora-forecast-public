@@ -25,7 +25,7 @@ is chosen by data availability rather than preference:
     mm/week. **The 7.0 is not a typo:** ``HYRAS_pr`` is a weekly *sum* (689-910
     mm/yr, correct for Germany) while ``DWD_evapo_p`` is a weekly *mean of daily*
     values (80-88 mm/yr, x7 = 557-615 mm/yr, correct German PET).
-    ``dataset.py::_GER_UNIT_SCALE`` omits that factor; harmless there because
+    ``gwl_forecast.data::_GER_UNIT_SCALE`` omits that factor; harmless there because
     per-well scaling absorbs a constant on one column, fatal in a P-PET difference.
 
 Denmark cannot use the bundled route: a well's meteo columns are exactly as long

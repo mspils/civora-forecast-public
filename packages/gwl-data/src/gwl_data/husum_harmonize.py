@@ -54,7 +54,7 @@ config is ``_DK_KW`` with Husum paths:
         static_id_col="ts_id",
         id_prefix="HUS_",
         file_pattern="HUS_*.csv",
-        rename=_DK_RENAME,                      # from dataset.py
+        rename=_DK_RENAME,                      # from gwl_forecast.data
         evap_col="evap_act",                    # canonical (post-rename)
         precip_col="pr",
         coord_cols=("lon", "lat"),

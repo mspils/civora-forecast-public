@@ -4,7 +4,7 @@
 # (so per-well scalers see the full pre-2013 range) and val/test use
 # real per-(R, m) ECMWF forecasts restricted to Monday issuances.
 #
-#   python gemsdk_main.py --yaml configs/gemsdk_tft_ger_weekly.yaml
+#   gwl-train --yaml packages/gwl-forecast/configs/gemsdk_tft_ger_weekly.yaml
 defaults:
   model_id: gemsdk_tft_ger_weekly
   model: TemporalFusionTransformer

@@ -20,7 +20,7 @@
 # removes it: with a combined no-forecast floor, GER+DK real minus THIS is the
 # value of the forecast for the model the poster actually reports.
 #
-# WHAT use_forecasts: false DOES (dataset.py): evaporation_pred /
+# WHAT use_forecasts: false DOES (gwl_forecast.data): evaporation_pred /
 # precipitation_pred are never created, known_len_extra becomes 0 and x_mark
 # carries only the 2 time columns. The model still sees all 15 measured weather
 # columns for the PAST -- it gets nothing about the future beyond the calendar.
@@ -43,7 +43,7 @@
 # Dataset_GEMS_Forecast lets a use_forecasts:false run enter the
 # issuance-anchored pipeline, so it gets a per-horizon curve.
 #
-#   python gemsdk_main.py --yaml configs/poster/gemsdk_tft_combined_noforecast.yaml
+#   gwl-train --yaml configs/poster/gemsdk_tft_combined_noforecast.yaml
 #   python poster/eval_batch.py --target husum --run-dirs \
 #       logs/poster/combined_noforecast/pinball/*/lightning_logs/version_0
 #
@@ -105,7 +105,7 @@ defaults:
   #
   # This config previously ran in shift mode (no forecast_in_mark) with
   # seq_len = pred_len = ext_forecast_length = 31, which tiles the horizon
-  # exactly and so never tripped the seq_len < pred_len guard in dataset.py.
+  # exactly and so never tripped the seq_len < pred_len guard in gwl_forecast.data.
   # It was self-consistent, but wrong for a TFT: in shift mode the weather
   # forecast enters as an OBSERVED past variable, so the model's known/future
   # branch carries nothing but the 2 time columns -- future_vsn selects over
@@ -145,7 +145,7 @@ defaults:
   dynamic_cols_ger: *dyn_cols
 
   # Floor on per-well length in WEEKS. MUST be set explicitly here.
-  # Without it dataset.py derives "long enough that the SMALLEST split holds one
+  # Without it gwl_forecast.data derives "long enough that the SMALLEST split holds one
   # full window": ceil((seq_len 31 + pred_len 30) / 0.1) = 610 weeks ~ 11.7 yr.
   # The Danish records run 2022-05..2026-06 -- 52..506 weeks, median 142 -- so
   # every single one of the 474 DK wells was silently dropped and this "combined"

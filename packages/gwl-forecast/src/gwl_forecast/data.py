@@ -87,7 +87,7 @@ def random_holdout_wells(
 
     Example - reserve 5% of DK wells and 5% of GER wells for test::
 
-        from dataset import random_holdout_wells
+        from gwl_forecast.data import random_holdout_wells
         dk_holdout = random_holdout_wells(
             "static/static_features_dk.csv",
             fraction=0.05,
@@ -1686,8 +1686,8 @@ class Dataset_GEMS_Combined(Dataset_GEMS):
 # ===========================================================================
 # gems-dk / gems-ger source bundles, dataset-mode registry and run helpers.
 #
-# These were previously defined inline in gemsdk_main.py; they live here so
-# every entrypoint (gemsdk_main.py, main_hyper.py, eval tooling) can build the
+# These were previously defined inline in gwl-train; they live here so
+# every entrypoint (gwl-train, gwl-hyper, eval tooling) can build the
 # same source-pinned datasets, sample the same holdout wells, and resolve the
 # real-forecast counterpart of a shift-mode run from one place.
 # ---------------------------------------------------------------------------
@@ -2096,7 +2096,7 @@ class _Dataset_GEMS_GER_HUS:
 class _Dataset_GEMS_GER_HUS_Forecast:
     """Joint GER + Husum with real ECMWF forecasts on val/test only (train
     uses shift-mode, mirroring _Dataset_GEMS_DK_GER_Forecast). This is the
-    dataset transfer_eval.py builds for zero-shot GER -> Husum evaluation:
+    dataset gwl-transfer-eval builds for zero-shot GER -> Husum evaluation:
     with every HUS_* well in ``args.holdout_wells``, the train pass only fits
     their per-well scalers and the test split carries their full series."""
 
@@ -2192,7 +2192,7 @@ def make_real_forecast_factory(synth_mode: str, dataset_modes: dict | None = Non
     dataset, or ``None`` if the current run is already a forecast-mode
     one (then the callback's real-forecast pass is a no-op).
     """
-    from callbacks import GemsGerCallback  # local import avoids an import cycle
+    from gwl_forecast.callbacks import GemsGerCallback  # local import avoids an import cycle
 
     dataset_modes = dataset_modes if dataset_modes is not None else DATASET_MODES
     real_mode = GemsGerCallback.SHIFT_TO_REAL.get(synth_mode)

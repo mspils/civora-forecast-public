@@ -24,7 +24,7 @@
 # same table as R1 numbers without saying which is which.
 #
 # TRAIN (GER only):
-#   python gemsdk_main.py --yaml configs/poster/gemsdk_tft_ger_diff.yaml --gpu 1
+#   gwl-train --yaml configs/poster/gemsdk_tft_ger_diff.yaml --gpu 1
 #
 # EVALUATE on all three targets -- these write
 # tft_ger_diff_*_{ger,husum,dk}_steps.csv and never collide with R1's files:
@@ -60,7 +60,7 @@ defaults:
   date_col: date
   features: MS
   freq: W
-  # THE LEVER. dataset.py appends `<target>_d1` (a first difference, first row
+  # THE LEVER. gwl_forecast.data appends `<target>_d1` (a first difference, first row
   # zeroed) and CustomDataModule.infer_args points target_idx at it and base_idx
   # at the level, so the model predicts CHANGES and
   # LightningModule_GEMS.predict_step integrates them back:
@@ -71,11 +71,11 @@ defaults:
   # 1. TARGET LEAK. The forecast columns are peeled off positionally
   #    (`scaled[:, -2:]`), and `_d1` was appended AFTER them -- so the future
   #    first difference of the target went into data_forecast and reached the
-  #    decoder as a known-future covariate. dataset.py now sorts the two
+  #    decoder as a known-future covariate. gwl_forecast.data now sorts the two
   #    *_pred columns last, so the invariant the split relies on holds.
   # 2. SCALE. The undifferencing is only valid if level and difference share one
   #    scale. forecastlib gets that free by undifferencing after
-  #    inverse_transform; this project stays in per-well z-space, so dataset.py
+  #    inverse_transform; this project stays in per-well z-space, so gwl_forecast.data
   #    fits every `_d1` column on its base column's scale with zero mean.
   #    Checked: level_z = base_z + cumsum(diff_z) to 5e-07 over 145 steps.
   diff: true
@@ -105,7 +105,7 @@ defaults:
   # Same data, different inductive bias. Runs trained before this change are not
   # comparable to these -- that is why poster/results and logs/poster were cleared.
   #
-  # NOTE: known_len_extra is NOT set here on purpose - dataset.py derives it
+  # NOTE: known_len_extra is NOT set here on purpose - gwl_forecast.data derives it
   # from forecast_in_mark (=2) and overwrites any yaml value. 'fused' requires
   # known_len_extra > 0, i.e. forecast_in_mark: true.
 

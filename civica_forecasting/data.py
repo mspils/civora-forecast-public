@@ -8,7 +8,7 @@ part that looks necessary -- the static scaler -- is already in the checkpoint.
 ``load.py`` sets ``args.static_scaler`` so the run's saved static scaler is
 reused rather than refit on the few wells loaded (refitting on five wells
 would silently move every static input). Beyond that, the mixin below changes
-two things, through hooks in ``dataset.py``:
+two things, through hooks in ``gwl_forecast.data``:
 
 * with ``open_horizon`` the test slice gets ``pred_len`` future rows, so the
   last window's encoder ends on the last observation and forecasts past it;
@@ -24,7 +24,7 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 
-from dataset import Dataset_GEMS, Dataset_GEMS_Forecast
+from gwl_forecast.data import Dataset_GEMS, Dataset_GEMS_Forecast
 
 
 def resample_rule(resample) -> str:

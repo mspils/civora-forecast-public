@@ -2,7 +2,7 @@
 # Both forecast modes (shift-mode and real ECMWF forecasts) are run via the
 # `combinations` block; each combination becomes its own training run.
 #
-#   python gemsdk_main.py --yaml configs/gemsdk_tft_dk_daily.yaml
+#   gwl-train --yaml packages/gwl-forecast/configs/gemsdk_tft_dk_daily.yaml
 defaults:
   model_id: gemsdk_tft_dk_daily
   model: TemporalFusionTransformer

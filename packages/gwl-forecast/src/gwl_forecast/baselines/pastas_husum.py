@@ -17,8 +17,8 @@ Fitted models land in ``<log_base>/<ts_id>_<model_id>/pastas_model.pas`` and
 can be reloaded via ``PastasWrapper.from_disk``; fit statistics are written to
 ``poster/results/pastas_fit_stats_<model_id>.csv``.
 
-    python baselines_pastas_husum.py                       # configs/pastas_husum.yaml
-    python baselines_pastas_husum.py --evap-source potential_evaporation_sum
+    python -m gwl_forecast.baselines.pastas_husum                       # packages/gwl-forecast/configs/pastas_husum.yaml
+    python -m gwl_forecast.baselines.pastas_husum --evap-source potential_evaporation_sum
 """
 
 from __future__ import annotations
@@ -38,14 +38,16 @@ import pandas as pd
 # them through offset.n - and rebind the names in every pastas module that
 # imported them at module level. Remove once pastas ships pandas-3 support.
 # ---------------------------------------------------------------------------
-import pastas_shim  # noqa: F401 - patches pastas on import, see that module
+from gwl_forecast.baselines import pastas_shim  # noqa: F401 - patches pastas on import, see that module
 import yaml
 from forecastlib import PastasWrapper
 from gwl_data import paths
 
+from gwl_forecast import CONFIGS
+
 import pastas as ps
 
-DEFAULT_CONFIG = Path("configs/pastas_husum.yaml")
+DEFAULT_CONFIG = CONFIGS / "pastas_husum.yaml"
 
 # ---------------------------------------------------------------------------
 # Optional pumping (well) stress - OFF by default, enable with --well-stress
@@ -347,7 +349,7 @@ def evaluate_perfect_forecasts(fitted: dict[str, tuple[PastasWrapper, pd.Series]
     and once as the raw simulation - and write per-(well, step) metrics plus
     the pooled skill-vs-lead curves."""
     # transfer_eval pulls in the full model stack; import only when scoring.
-    from transfer_eval import ensemble_to_series, per_well_step_metrics, skill_by_step
+    from gwl_forecast.evaluation import ensemble_to_series, per_well_step_metrics, skill_by_step
 
     out_dir = Path("poster/results")
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -395,7 +397,7 @@ def evaluate_perfect_forecasts(fitted: dict[str, tuple[PastasWrapper, pd.Series]
 # WHAT IS AND IS NOT INJECTED. Only PRECIPITATION comes from the ensemble.
 # The archive holds `total_precipitation` and `evaporation` (ACTUAL evap),
 # while the fitted models use `potential_evaporation_sum` as their evap stress
-# (configs/pastas_husum.yaml) - feeding actual evaporation into a slot the
+# (packages/gwl-forecast/configs/pastas_husum.yaml) - feeding actual evaporation into a slot the
 # model learned as potential ET would silently swap the physical quantity.
 # So evaporation stays OBSERVED unless --fc-evap is passed, which is only
 # defensible when the model was fitted with evap_source: evaporation_sum.
@@ -543,7 +545,7 @@ def evaluate_real_forecasts(fitted: dict[str, tuple[PastasWrapper, pd.Series]],
     per-(well, step) metrics, the pooled skill curve, the per-(well, origin,
     step) series that keeps ``forecast_origin`` for origin alignment, and the
     per-member / forecast-variant breakdowns."""
-    from transfer_eval import (ensemble_to_series, member_variants,
+    from gwl_forecast.evaluation import (ensemble_to_series, member_variants,
                                per_member_step_metrics, per_well_step_metrics,
                                skill_by_step)
 

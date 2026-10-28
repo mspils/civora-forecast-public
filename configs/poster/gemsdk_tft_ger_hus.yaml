@@ -14,7 +14,7 @@
 # the held-out GER wells (fraction 0.1, seed 42, plus one held-out Husum
 # well) keep their full series in test as usual.
 #
-#   python gemsdk_main.py --yaml configs/gemsdk_tft_ger_hus.yaml
+#   gwl-train --yaml configs/poster/gemsdk_tft_ger_hus.yaml
 defaults:
   model_id: gemsdk_tft_ger_hus
   model: TemporalFusionTransformer
@@ -54,7 +54,7 @@ defaults:
 
   # How the 2 forecast columns appended to x_mark are embedded. NOT pinned --
   # SWEPT per arm (per_var vs fused), see `arms:` below and the long note in
-  # gemsdk_tft_ger_transfer.yaml. known_len_extra is set by dataset.py; 'fused'
+  # gemsdk_tft_ger_transfer.yaml. known_len_extra is set by gwl_forecast.data; 'fused'
   # requires it > 0, i.e. forecast_in_mark: true.
 
   # Husum columns default to the GER list inside _build_ger_hus_sources.

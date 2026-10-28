@@ -16,7 +16,7 @@
 # Compare test_* (and realfc_test_*) metrics between the two runs in
 # tensorboard under logs/gemsdk_tft/ger_ablation_dtm20/.
 #
-#   python gemsdk_main.py --yaml configs/gemsdk_tft_ger_ablation_dtm20.yaml
+#   gwl-train --yaml configs/poster/gemsdk_tft_ger_ablation_dtm20.yaml
 defaults:
   model_id: gemsdk_tft_ger_ablation_dtm20
   model: TemporalFusionTransformer
@@ -54,7 +54,7 @@ defaults:
 
   # How the 2 forecast columns appended to x_mark are embedded. NOT pinned --
   # SWEPT per arm (per_var vs fused), see `arms:` below and the long note in
-  # gemsdk_tft_ger_transfer.yaml. known_len_extra is set by dataset.py; 'fused'
+  # gemsdk_tft_ger_transfer.yaml. known_len_extra is set by gwl_forecast.data; 'fused'
   # requires it > 0, i.e. forecast_in_mark: true.
 
   # GER dynamic feature set, canonical (post-rename) names; excludes GWL_flag.

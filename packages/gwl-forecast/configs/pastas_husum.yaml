@@ -1,6 +1,6 @@
 # Pastas baselines for the harmonized Husum wells (poster/PLAN.md Phase 1).
 #
-#   python baselines_pastas_husum.py [configs/pastas_husum.yaml]
+#   python -m gwl_forecast.baselines.pastas_husum [packages/gwl-forecast/configs/pastas_husum.yaml]
 #
 # Model defaults mirror idaflex-forecast/configs/fit_config_example.yaml
 # (linear recharge, exponential response, AR noise model), but the data come

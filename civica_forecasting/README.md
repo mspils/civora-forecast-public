@@ -103,7 +103,7 @@ that only in June, and the Danish ERA5 is behind that again (step 1). The
 w12p8 config needs 12 weeks:
 
 ```bash
-python gemsdk_main.py --yaml configs/civica_forecasting/gemsdk_tft_combined_w12p8.yaml --gpu 0
+gwl-train --yaml configs/civica_forecasting/gemsdk_tft_combined_w12p8.yaml --gpu 0
 ```
 
 Six arms, all pinball + per_var, under

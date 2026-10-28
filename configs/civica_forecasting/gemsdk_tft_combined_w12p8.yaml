@@ -21,7 +21,7 @@
 #
 # Everything not commented is gemsdk_tft_combined_weekly.yaml.
 #
-#   python gemsdk_main.py --yaml configs/civica_forecasting/gemsdk_tft_combined_w12p8.yaml --gpu 0
+#   gwl-train --yaml configs/civica_forecasting/gemsdk_tft_combined_w12p8.yaml --gpu 0
 #
 # Then, per arm:
 #   from civica_forecasting import load_forecaster

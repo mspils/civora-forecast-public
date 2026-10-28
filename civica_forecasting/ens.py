@@ -158,7 +158,7 @@ def ens_forecast(fc, run: pd.Timestamp | str | None = None,
     ``beyond`` (source after day 15: seas5 / climatology) and, for pinball
     models, ``model_q*``.
     """
-    from lightning_module import level_index
+    from gwl_forecast.module import level_index
     from gwl_data.era5_arco import MONTHLY_DIR
     from gwl_data.era5_zarr import ZARR_PATH, open_era5
     from gwl_data.extract_era5_to_stations import (

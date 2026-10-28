@@ -46,7 +46,7 @@ autocorrelation is 1.000 to three decimals, and the mean diurnal cycle spans
 response function on noise while trying to identify a week-scale memory from a
 nine-month record.
 
-Both resolutions are therefore written, and ``baselines_pastas_odense.py``
+Both resolutions are therefore written, and ``gwl_forecast.baselines.pastas_odense``
 defaults to the daily one. Switching is a flag, not a re-download.
 
     python -m gwl_data.odense_download

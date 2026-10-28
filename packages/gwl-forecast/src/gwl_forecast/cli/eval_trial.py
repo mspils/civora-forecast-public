@@ -9,11 +9,11 @@ writes ``metrics.parquet`` into the run dir, exactly as a normal training run
 would. No retraining: the best checkpoint is reloaded and only scored.
 
     # best trial of a study
-    python eval_trial.py --study hyper_ger --storage sqlite:///logs/optuna/optuna_main.db
+    gwl-eval-trial --study hyper_ger --storage sqlite:///logs/optuna/optuna_main.db
     # a specific run directory
-    python eval_trial.py --run-dir logs/hyper/gemsdk_ger/dynamic/version_3
+    gwl-eval-trial --run-dir logs/hyper/gemsdk_ger/dynamic/version_3
     # a specific trial number, on a given GPU
-    python eval_trial.py --study hyper_ger --trial 12 --device cuda:1
+    gwl-eval-trial --study hyper_ger --trial 12 --device cuda:1
 
 Importable too: ``evaluate_run(run_dir, device=...)`` returns the metric_dict
 (and writes the parquet), e.g. for use from a notebook.
@@ -28,9 +28,9 @@ import torch
 from forecastlib.data_provider.data_module import CustomDataModule
 from forecastlib.utils.tools import load_model_settings
 
-from callbacks import GemsGerCallback
-from dataset import DATASET_MODES, make_real_forecast_factory
-from lightning_module import LightningModule_GEMS
+from gwl_forecast.callbacks import GemsGerCallback
+from gwl_forecast.data import DATASET_MODES, make_real_forecast_factory
+from gwl_forecast.module import LightningModule_GEMS
 
 
 def _resolve_mode(args) -> str:

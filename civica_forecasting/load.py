@@ -30,7 +30,7 @@ from forecastlib.utils.tools import load_model_settings
 
 from civica_forecasting.data import LocalDataset, LocalForecastDataset, resample_rule
 from gwl_data import paths
-from dataset import (
+from gwl_forecast.data import (
     _DK_KW,
     _GER_KW,
     _HUS_KW,
@@ -42,8 +42,8 @@ from dataset import (
     _build_ger_hus_sources,
     static_scaler_from_args,
 )
-from lightning_module import LightningModule_GEMS, predict_per_member
-from transfer_eval import predict_dense, resolve_device
+from gwl_forecast.module import LightningModule_GEMS, predict_per_member
+from gwl_forecast.evaluation import predict_dense, resolve_device
 
 # id prefix -> (source bundle, default root) for wells from a source the run
 # did not train on.

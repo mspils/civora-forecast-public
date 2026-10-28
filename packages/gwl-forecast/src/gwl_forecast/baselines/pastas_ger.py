@@ -17,9 +17,9 @@ Designed to be started and forgotten:
 * **Incremental.** Fit statistics are appended per chunk, so a kill -9 at
   hour three does not throw away hours one and two.
 
-    python baselines_pastas_ger.py                       # all wells, all cores
-    python baselines_pastas_ger.py --workers 8 --limit 50
-    python baselines_pastas_ger.py --refit               # ignore existing models
+    python -m gwl_forecast.baselines.pastas_ger                       # all wells, all cores
+    python -m gwl_forecast.baselines.pastas_ger --workers 8 --limit 50
+    python -m gwl_forecast.baselines.pastas_ger --refit               # ignore existing models
 
 ** UNITS: the two stresses do NOT arrive in the same unit. **
 Verified across wells, on 2000-2010 annual totals:
@@ -56,9 +56,11 @@ import yaml
 
 # Importing the Husum module also installs its pastas x pandas-3 shim and gives
 # us fit_well / holdout_metrics, so the two sources are fitted by identical code.
-import baselines_pastas_husum as bph
+from gwl_forecast.baselines import pastas_husum as bph
 from forecastlib import PastasWrapper
 from gwl_data import paths
+
+from gwl_forecast import CONFIGS
 
 GER_ROOT = paths.GER_ROOT
 GER_DYNAMIC = GER_ROOT / "dynamic"
@@ -123,7 +125,7 @@ def fit_one(args_tuple) -> dict:
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--config", type=Path, default=Path("configs/pastas_ger.yaml"),
+    p.add_argument("--config", type=Path, default=CONFIGS / "pastas_ger.yaml",
                    help="Same schema as the Husum config, different values: "
                         "GEMS-GER is weekly and 32 years long, which changes "
                         "both the response function and the recharge model. "

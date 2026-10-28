@@ -84,7 +84,7 @@ class LightningModule_GEMS(CustomLightningModule):
             # cumulative sum of one onto the other would mix units. This class
             # deliberately stays in per-well scaled space (see the module
             # docstring), so the identity has to hold THERE -- which it does,
-            # because dataset.py now fits every `_d1` column on its base
+            # because gwl_forecast.data now fits every `_d1` column on its base
             # column's scale with zero mean. Verified on a built dataset:
             # level_z = base_z + cumsum(diff_z) to 5e-07 over 145 steps.
             x_base = batch_x[:, -1, self.base_idx][:, None]

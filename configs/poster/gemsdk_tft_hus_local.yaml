@@ -32,7 +32,7 @@
 # Expect tiny training sets - failures/overfitting here are a RESULT (why
 # multi-location training exists), not a bug.
 #
-#   python gemsdk_main.py --yaml configs/gemsdk_tft_hus_local.yaml
+#   gwl-train --yaml configs/poster/gemsdk_tft_hus_local.yaml
 defaults:
   model_id: gemsdk_tft_hus_local
   model: TemporalFusionTransformer
@@ -69,7 +69,7 @@ defaults:
 
   # How the 2 forecast columns appended to x_mark are embedded. NOT pinned --
   # SWEPT per arm (per_var vs fused), see `arms:` below and the long note in
-  # gemsdk_tft_ger_transfer.yaml. known_len_extra is set by dataset.py; 'fused'
+  # gemsdk_tft_ger_transfer.yaml. known_len_extra is set by gwl_forecast.data; 'fused'
   # requires it > 0, i.e. forecast_in_mark: true.
 
   # Husum CSVs carry the DK/ERA5 schema; same canonical 15 columns as the

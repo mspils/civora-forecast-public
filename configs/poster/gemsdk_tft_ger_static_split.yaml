@@ -11,7 +11,7 @@
 # the pastas baselines (fit < 2022, scored at 2022+ origins; filter the
 # step CSVs to forecast_origin >= 2022 for the exact head-to-head).
 #
-#   python gemsdk_main.py --yaml configs/gemsdk_tft_ger_static_split.yaml
+#   gwl-train --yaml configs/poster/gemsdk_tft_ger_static_split.yaml
 defaults:
   model_id: gemsdk_tft_ger_static_split
   model: TemporalFusionTransformer
@@ -49,7 +49,7 @@ defaults:
 
   # How the 2 forecast columns appended to x_mark are embedded. NOT pinned --
   # SWEPT per arm (per_var vs fused), see `arms:` below and the long note in
-  # gemsdk_tft_ger_transfer.yaml. known_len_extra is set by dataset.py; 'fused'
+  # gemsdk_tft_ger_transfer.yaml. known_len_extra is set by gwl_forecast.data; 'fused'
   # requires it > 0, i.e. forecast_in_mark: true.
 
   dynamic_cols_ger:

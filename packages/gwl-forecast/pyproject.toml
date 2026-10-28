@@ -1,0 +1,41 @@
+[project]
+name = "gwl-forecast"
+version = "0.1.0"
+description = "Groundwater-level forecasting and transfer evaluation (DK, GER, Husum) on top of forecastlib"
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = [
+    "forecastlib[database,wrappers] @ git+https://github.com/mspils/forecastlib",
+    "gwl-data",
+    "lightning>=2.6.1",
+    "matplotlib>=3.10.8",
+    "numpy>=2.4.4",
+    "optuna>=4.8.0",
+    "optuna-integration>=4.9.0",
+    "pandas>=3.0.2",
+    "pastas>=1.11.0",
+    "pyarrow>=25.0.1",
+    "pyproj>=3.7.2",
+    "pyyaml>=6.0.3",
+    "scikit-learn>=1.8.0",
+    "torch>=2.11.0",
+    "tqdm>=4.67.3",
+    "xarray>=2026.4.0",
+]
+
+[project.scripts]
+gwl-train = "gwl_forecast.cli.train:main"
+gwl-hyper = "gwl_forecast.cli.hyper:main"
+gwl-transfer-eval = "gwl_forecast.cli.transfer_eval:main"
+gwl-eval-trial = "gwl_forecast.cli.eval_trial:main"
+gwl-train-gemsger = "gwl_forecast.cli.train_gemsger:main"
+
+[tool.uv.sources]
+gwl-data = { workspace = true }
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.metadata]
+allow-direct-references = true

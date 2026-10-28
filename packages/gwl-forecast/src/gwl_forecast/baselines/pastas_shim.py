@@ -14,7 +14,7 @@ This used to live inside ``baselines_pastas_husum``, which meant any other
 script needed to import that whole module -- pumping data, config loading and
 all -- just to make pastas work. Import this instead::
 
-    import pastas_shim  # noqa: F401  - patches pastas on import
+    from gwl_forecast.baselines import pastas_shim  # noqa: F401  - patches pastas on import
     import pastas as ps
 
 Remove once pastas ships pandas-3 support.

@@ -47,7 +47,7 @@
 #   Depth/UpFilter/           well construction, only 45-71% populated. Kept
 #   LoFilter/ScrLength        because they are the most direct hydrogeological
 #                             descriptors in the file; gaps are mean-imputed
-#                             (dataset.py now fills the standardized frame with
+#                             (gwl_forecast.data now fills the standardized frame with
 #                             0 after scaling -- until this config that fillna
 #                             was promised in a comment but never performed, and
 #                             a sparse column would have produced a NaN loss).
@@ -55,7 +55,7 @@
 # GER-only, so score on the GER test set. The plain --target ger form covers
 # ger_transfer (the comparison partner) as well -- it has no GER-target results
 # yet either, since --ger did not exist before:
-#   python gemsdk_main.py --yaml configs/poster/gemsdk_tft_ger_ablation_statics.yaml --gpu 1
+#   gwl-train --yaml configs/poster/gemsdk_tft_ger_ablation_statics.yaml --gpu 1
 #   python poster/eval_batch.py --target ger --device cuda:1
 
 defaults:
@@ -109,7 +109,7 @@ defaults:
   # Same data, different inductive bias. Runs trained before this change are not
   # comparable to these -- that is why poster/results and logs/poster were cleared.
   #
-  # NOTE: known_len_extra is NOT set here on purpose - dataset.py derives it
+  # NOTE: known_len_extra is NOT set here on purpose - gwl_forecast.data derives it
   # from forecast_in_mark (=2) and overwrites any yaml value. 'fused' requires
   # known_len_extra > 0, i.e. forecast_in_mark: true.
 

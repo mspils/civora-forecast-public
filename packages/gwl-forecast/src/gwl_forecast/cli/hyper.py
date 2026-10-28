@@ -1,7 +1,7 @@
 """Hyperparameter optimization entrypoint using Optuna.
 
 Usage example:
-  python main_hyper.py --yaml configs/comb_exp1/autoformer.yaml --trials 20
+  gwl-hyper --yaml packages/gwl-forecast/configs/gemsdk_hyper_dk.yaml --trials 20
 
 The yaml should contain a `defaults` section and optionally `combinations` section
 (similar to main_yaml.py). If combinations are provided, separate studies will be created
@@ -24,9 +24,9 @@ from lightning.pytorch.callbacks import EarlyStopping, ModelCheckpoint, TQDMProg
 from lightning.pytorch.loggers import TensorBoardLogger
 from optuna.integration import PyTorchLightningPruningCallback
 
-from callbacks import GemsGerCallback
-from dataset import DATASET_MODES, make_real_forecast_factory, sample_holdout
-from lightning_module import LightningModule_GEMS
+from gwl_forecast.callbacks import GemsGerCallback
+from gwl_forecast.data import DATASET_MODES, make_real_forecast_factory, sample_holdout
+from gwl_forecast.module import LightningModule_GEMS
 
 MONITOR = "val_loss"
 PREFERED_GPU = 2

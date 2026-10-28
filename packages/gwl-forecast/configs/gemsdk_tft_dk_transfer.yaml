@@ -14,7 +14,7 @@
 # evaluation honest (their per-well scaler + forecast origins use only the
 # first N days, as a sensor installed N days ago would have).
 #
-#   python gemsdk_main.py --yaml configs/gemsdk_tft_dk_transfer.yaml
+#   gwl-train --yaml packages/gwl-forecast/configs/gemsdk_tft_dk_transfer.yaml
 defaults:
   model_id: gemsdk_tft_dk_transfer
   model: TemporalFusionTransformer

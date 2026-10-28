@@ -41,7 +41,7 @@ residual there decays into the horizon with the fitted AR timescale,
 anchoring dominates -- without it the forecast is just a slice of one long
 simulation and starts wherever the fit happens to sit.
 
-    import baselines_pastas_odense as bpo
+    from gwl_forecast.baselines import pastas_odense as bpo
     data = bpo.load_data()
     fits = bpo.fit_all(data)
     fc   = bpo.forecast_all(fits, data)
@@ -54,7 +54,7 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 from gwl_data import paths
-import pastas_shim  # noqa: F401 - patches pastas on import
+from gwl_forecast.baselines import pastas_shim  # noqa: F401 - patches pastas on import
 from forecastlib import PastasWrapper
 
 DATA_DAILY = paths.ODENSE_ROOT / "odense_daily.csv"

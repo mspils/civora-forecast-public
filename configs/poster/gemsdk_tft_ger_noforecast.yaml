@@ -15,7 +15,7 @@
 # at long leads. If R8 matches R1 everywhere, the forecast covariates are
 # decoration and the poster has to say so.
 #
-# WHAT use_forecasts: false DOES (dataset.py): the evaporation_pred /
+# WHAT use_forecasts: false DOES (gwl_forecast.data): the evaporation_pred /
 # precipitation_pred columns are never created, so known_len_extra becomes 0
 # and x_mark carries only the 2 time columns (vs 4 in R1).
 # forecast_in_mark is kept true below but is inert -- _mark_forecast_cols is
@@ -36,9 +36,9 @@
 # pooled and per-well metrics but does not break them down by forecast step;
 # skill-vs-horizon comes from transfer_eval.skill_by_step, and BOTH of its
 # entry points rebuild a Dataset_GEMS_Forecast, which rejects
-# use_forecasts=False (dataset.py:1023). So R8 vs R1 compares aggregates, not
+# use_forecasts=False (gwl_forecast.data:1023). So R8 vs R1 compares aggregates, not
 # the shape of the gap over lead time. poster/PLAN.md Phase 3 has the ~5-line
-# dataset.py change that unlocks the curve, and the reason the guard must be
+# gwl_forecast.data change that unlocks the curve, and the reason the guard must be
 # relaxed rather than deleted.
 #
 # The training run itself is unaffected: the callback's real-forecast factory
@@ -47,7 +47,7 @@
 # the envelope coverage are absent -- correct, since with no forecast input
 # every ensemble member would predict the identical trajectory.
 #
-#   python gemsdk_main.py --yaml configs/poster/gemsdk_tft_ger_noforecast.yaml
+#   gwl-train --yaml configs/poster/gemsdk_tft_ger_noforecast.yaml
 defaults:
   model_id: gemsdk_tft_ger_noforecast
   model: TemporalFusionTransformer
@@ -84,7 +84,7 @@ defaults:
   # from gemsdk_tft_ger_transfer.yaml.
   use_forecasts: false
 
-  # Inert while use_forecasts is false (dataset.py gates the split-out on
+  # Inert while use_forecasts is false (gwl_forecast.data gates the split-out on
   # forecast_in_mark AND use_forecasts). Kept at R1's value so a diff
   # against that config shows exactly one changed setting.
   forecast_in_mark: true
@@ -107,7 +107,7 @@ defaults:
   # Same data, different inductive bias. Runs trained before this change are not
   # comparable to these -- that is why poster/results and logs/poster were cleared.
   #
-  # NOTE: known_len_extra is NOT set here on purpose - dataset.py derives it
+  # NOTE: known_len_extra is NOT set here on purpose - gwl_forecast.data derives it
   # from forecast_in_mark (=2) and overwrites any yaml value. 'fused' requires
   # known_len_extra > 0, i.e. forecast_in_mark: true.
 

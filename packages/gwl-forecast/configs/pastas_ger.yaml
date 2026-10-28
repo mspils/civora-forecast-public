@@ -1,9 +1,9 @@
 # Pastas baselines for the 3207 GEMS-GER wells.
 #
-#   python baselines_pastas_ger.py                      # this config is the default
-#   python baselines_pastas_ger.py --workers 16
+#   python -m gwl_forecast.baselines.pastas_ger                      # this config is the default
+#   python -m gwl_forecast.baselines.pastas_ger --workers 16
 #
-# NOT a copy of configs/pastas_husum.yaml. GEMS-GER differs from the Husum
+# NOT a copy of packages/gwl-forecast/configs/pastas_husum.yaml. GEMS-GER differs from the Husum
 # source in two ways that both change the right model, and using the Husum
 # settings here produces models that do not fit their own training data.
 #
@@ -57,7 +57,7 @@ data:
   test_start: "2018-01-01"
 
   # Raw GEMS-GER column name (this script reads the CSVs directly, before
-  # dataset.py's rename). DWD_evapo_p is POTENTIAL ET, which is what a pastas
+  # gwl_forecast.data's rename). DWD_evapo_p is POTENTIAL ET, which is what a pastas
   # recharge model expects -- it estimates actual ET internally.
   # DWD_evapo_r (actual) is available and selectable via --evap-source.
   evap_source: DWD_evapo_p
