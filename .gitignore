@@ -14,3 +14,6 @@ poster/results_4wells/
 poster/results/
 poster/results_archive_seq13/
 poster/figures/
+
+# separate repo, to be moved out of this tree
+idaflex-forecast/
