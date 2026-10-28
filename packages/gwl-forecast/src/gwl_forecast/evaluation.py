@@ -28,10 +28,8 @@ from gwl_forecast.data import (
     _HUS_KW,
     HUS_DYNAMIC_CANONICAL,
     Dataset_GEMS,
-    _Dataset_GEMS_DK_Forecast,
     _Dataset_GEMS_DK_GER_Forecast,
     _Dataset_GEMS_DK_GER_HUS_Forecast,
-    _Dataset_GEMS_GER_Forecast,
     _Dataset_GEMS_GER_HUS_Forecast,
     random_holdout_wells,
     static_scaler_from_args,
@@ -120,24 +118,31 @@ def resolve_holdout_wells(args):
     )
 
 
+#: (has DK, has GER, has HUS) -> real-forecast mode, one per source combination.
+_FORECAST_MODE_BY_SOURCES = {
+    (True, False, False): "dk_forecast",
+    (False, True, False): "ger_forecast",
+    (False, False, True): "hus_forecast",
+    (True, True, False): "combined_forecast",
+    (True, False, True): "dk_hus_forecast",
+    (False, True, True): "ger_hus_forecast",
+    (True, True, True): "combined_hus_forecast",
+}
+
+
 def forecast_class_for(run_dir, device=None):
     """Pick the real-ECMWF-forecast dataset class matching how the run was
-    trained, inferred from the saved ``args.data`` class name. So DK runs get
-    ``_Dataset_GEMS_DK_Forecast``, GER runs ``_Dataset_GEMS_GER_Forecast`` (its
-    train pass uses shift-mode so the per-well scalers fit on the full pre-2013
-    range), and combined runs ``_Dataset_GEMS_DK_GER_Forecast``."""
+    trained, inferred from the saved ``args.data`` class name: the same
+    sources, each with its forecast counterpart (e.g. a GER+HUS run gets
+    ``_Dataset_GEMS_GER_HUS_Forecast``; its train pass uses shift-mode so the
+    per-well scalers fit on the full pre-2013 range).
+
+    Every source has to be matched: picking by "has GER" alone used to give a
+    GER+HUS run the GER-only class, which silently dropped its Husum wells.
+    """
     name = str(load_model_settings(Path(run_dir), device).data)
-    has_dk, has_ger, has_hus = "DK" in name, "GER" in name, "HUS" in name
-    if has_dk and has_ger:
-        return _Dataset_GEMS_DK_GER_Forecast
-    if has_ger:
-        return _Dataset_GEMS_GER_Forecast
-    if has_hus:
-        # A Husum-only run (hus_local) scored on its OWN test set. Without this
-        # it fell through to the DK class and would have been built against a
-        # source it never saw.
-        return DATASET_MODES["hus_forecast"]
-    return _Dataset_GEMS_DK_Forecast
+    key = ("DK" in name, "GER" in name, "HUS" in name)
+    return DATASET_MODES[_FORECAST_MODE_BY_SOURCES.get(key, "dk_forecast")]
 
 
 def build_forecast_set(run_dir, flag="test", full_series=False, device=None, forecast_cls=None):
