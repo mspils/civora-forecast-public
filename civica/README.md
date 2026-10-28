@@ -24,9 +24,7 @@ the well actually did. Two routes, both trained and compared on identical folds:
   trained by NLL against the well's observed values; plus a quantile head trained
   by pinball loss. **CRPS is tracked for every head, always.**
 
-Not to be confused with `thresholds/`, an earlier attempt at the same question
-whose data decisions are carried over here and whose artefacts in `logs/civica/`
-are left untouched. This package is also unrelated to the repo-root `README.md`,
+This package is unrelated to the repo-root `README.md`,
 which belongs to the time-series *forecasting* project.
 
 ---
@@ -65,8 +63,6 @@ scoreboard, the target predictions and the figures.
 | `configs/civica/distribution.yaml` | the config |
 | `dataset/denmark_data/civica/` | prepared data (parquet) |
 | `logs/civica_dist/` | **generated output only** — checkpoints, scoreboard, figures |
-
-`paths.py` asserts at import that nothing resolves into `logs/civica/`.
 
 ---
 
@@ -222,9 +218,9 @@ in DK but vary in GER — those are country dummies, not features.
 **Leaky features raise.** Anything whose expectation drifts with record length,
 plus the stub's own max/min/range and `med_stub_m` in metres.
 
-**One deliberate departure from `thresholds/ml.py`:** `log_iqr_stub_m` — the
-stub's amplitude in metres — is included. That module banned absolute mean *and*
-scale. The ban is right for the mean (a borehole datum) and wrong for the scale
+**The stub's scale is a feature, its level is not:** `log_iqr_stub_m` — the
+stub's amplitude in metres — is included, while absolute means are banned.
+That split is right for the mean (a borehole datum) and wrong for the scale
 (an amplitude, comparable across wells): its correlation with the thing being
 predicted is −0.53, and scale is the dominant correction.
 

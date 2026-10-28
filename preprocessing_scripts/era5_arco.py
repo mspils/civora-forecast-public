@@ -10,7 +10,7 @@ hours. Needs the ``alternative-sources`` extra (gcsfs, zarr); no credentials.
 Writes ``era5_YYYYMM_<variable>_<stat>.nc`` to ``era5_dk_monthly/``, in the
 format of the CDS daily-statistics files: same short names (tp, t2m, ...),
 units, grid and ``valid_time`` axis. A separate directory on purpose -- civica
-and thresholds glob ``era5_dk/era5_*_<var>.nc`` and would double-count
+globs ``era5_dk/era5_*_<var>.nc`` and would double-count
 overlapping months. ``extract_era5_to_stations.load_era5`` merges both, the
 monthly files winning where they overlap.
 

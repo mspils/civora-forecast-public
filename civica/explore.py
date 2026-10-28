@@ -10,8 +10,7 @@ is a read plus a coordinate change. A hundred wells cost the same as one.
 
 **Three views of the same object:**
 
-``exceedance``  P(water table within d of terrain) against d — the decision view,
-                and the one the earlier `thresholds/` figure used.
+``exceedance``  P(water table within d of terrain) against d — the decision view.
 ``density``     the predicted pdf against a histogram/KDE of what the well
                 actually did — the distributional view.
 ``quantile``    predicted against actual quantiles — the calibration view, where

@@ -8,9 +8,6 @@
 #
 # This file carries deviations from the defaults in civica/config.py, which is
 # where every field is documented. Anything absent here uses that default.
-#
-# Not to be confused with configs/civica/thresholds.yaml, which belongs to the
-# older thresholds/ package and is left alone.
 
 # Which pool the model trains on. Three variants exist and all three are
 # supported; dkger_weekly is the default because DK alone offers only ~21

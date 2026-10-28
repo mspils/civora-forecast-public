@@ -1,13 +1,7 @@
 """Every path this package reads or writes, in one place.
 
-Two rules are enforced here rather than restated in each module:
-
-  * Prepared data goes to ``dataset/denmark_data/civica/``; run output goes to
-    ``logs/civica_dist/``. Nothing hand-written ever lands in ``logs/``.
-  * ``logs/civica/`` belongs to the older ``thresholds/`` package and must stay
-    reachable and untouched, so its artefacts remain reproducible. Any output
-    path that resolves inside it is a bug, and :func:`_assert_disjoint` turns it
-    into an import-time failure instead of a silent overwrite.
+Prepared data goes to ``dataset/denmark_data/civica/``; run output goes to
+``logs/civica_dist/``. Nothing hand-written ever lands in ``logs/``.
 """
 
 from __future__ import annotations
@@ -41,9 +35,6 @@ STATION_FILTER_DIR = ROOT / "preprocessing_scripts"
 # --- outputs ---------------------------------------------------------------
 DATA = DK_DIR / "civica"
 LOGS = ROOT / "logs" / "civica_dist"
-
-#: Owned by ``thresholds/``. Never written to, never nested under.
-FORBIDDEN = ROOT / "logs" / "civica"
 
 CONFIG_DEFAULT = ROOT / "configs" / "civica" / "distribution.yaml"
 
@@ -165,19 +156,6 @@ ODENSE_ESTIMATES = LOGS / "odense_estimates.parquet"
 ODENSE_CURVES = LOGS / "odense_curves.parquet"
 FIGURES = LOGS / "figures"
 REPORT_MD = LOGS / "report.md"
-
-
-def _assert_disjoint() -> None:
-    """Fail at import if an output path would land in the thresholds/ artefacts."""
-    for p in (DATA, LOGS):
-        if p == FORBIDDEN or FORBIDDEN in p.parents:
-            raise RuntimeError(
-                f"civica output path {p} resolves inside {FORBIDDEN}, which is owned "
-                "by the thresholds/ package and must not be written to."
-            )
-
-
-_assert_disjoint()
 
 
 def ensure_dirs() -> None:
