@@ -1,7 +1,10 @@
 """The refresh pipeline: keep the store current and the forecasts issued.
 
+This is what runs the models; the dashboard only reads the store (and asks
+for a refresh through it). Run it as its own process:
+
     python -m civica_forecasting.service --once      # one refresh, then exit
-    python -m civica_forecasting.service             # loop every refresh_hours
+    python -m civica_forecasting.service             # loop every refresh_hours (civica-service)
     python -m civica_forecasting.service --add DK_26495   # add a well, then refresh
     python -m civica_forecasting.service --refetch-gwl --once    # re-download all GWL records
 
@@ -10,6 +13,8 @@ own -- a WatsonC outage does not stop the forecast from the data already there:
 
 1. **GWL** -- new days per well from WatsonC (the last ``gwl_overlap_days`` are
    re-fetched in case of revisions; a new well gets its whole record).
+   Then the gwl-dist long-run estimates, imported if their files changed
+   (``longrun.import_files``).
 2. **ERA5** -- the ARCO monthly top-up (``era5_arco``), a no-op when nothing
    new is published; then the Zarr copy (``era5_zarr.sync``: last 100 days
    rewritten, new days appended) that every weather read below uses.
@@ -100,8 +105,12 @@ def add_wells(store: Store, ids: list[str]) -> list[str]:
 
 
 def terrain_levels(ids) -> dict[str, float]:
-    """WatsonC's surveyed terrain level (m DVR90, the GWL datum) per well."""
-    loc = pd.read_csv(LOCATIONS_CSV, usecols=["ts_id", "terrainlevel"]).dropna()
+    """WatsonC's surveyed terrain level (m DVR90, the GWL datum) per well;
+    wells without a survey (no value, or the 0.0 placeholder) are left out."""
+    from civica_forecasting.catalog import surveyed_terrain
+
+    loc = pd.read_csv(LOCATIONS_CSV, usecols=["ts_id", "terrainlevel"])
+    loc = loc.assign(terrainlevel=surveyed_terrain(loc.terrainlevel)).dropna()
     t = dict(zip("DK_" + loc.ts_id.astype(int).astype(str), loc.terrainlevel, strict=True))
     return {w: t[w] for w in ids if w in t}
 
@@ -200,15 +209,25 @@ def refresh(cfg: dict, store: Store | None = None, say=print) -> None:
     if wells.empty:
         store.log("refresh", False, "no active groundwater wells")
         return
-    missing_terrain = list(wells.index[wells.terrain.isna()])
-    if missing_terrain:                    # wells added before the column existed
-        store.set_terrain(terrain_levels(missing_terrain))
+    # wells added before the column existed, or stored with WatsonC's 0.0
+    # placeholder before it was recognised as one (cleared to NULL)
+    missing_terrain = list(wells.index[wells.terrain.isna() | (wells.terrain == 0.0)])
+    if missing_terrain:
+        found = terrain_levels(missing_terrain)
+        store.set_terrain({w: found.get(w) for w in missing_terrain})
+        wells = store.wells().loc[wells.index]
     today = pd.Timestamp.now().normalize()
 
     # 1. GWL ------------------------------------------------------------------
     with _Step(store, "gwl", say) as s:
         got = fetch_gwl(store, wells.index, cfg["gwl_overlap_days"])
         s.done(f"{len(got)}/{len(wells)} wells updated: " + ", ".join(got))
+
+    # gwl-dist long-run estimates: imported when its files changed (cheap)
+    with _Step(store, "longrun", say) as s:
+        from civica_forecasting.longrun import import_files
+
+        s.done(import_files(store, cfg))
 
     # 2. ERA5 top-up ---------------------------------------------------------------
     with _Step(store, "era5", say) as s:
@@ -321,26 +340,35 @@ def refresh(cfg: dict, store: Store | None = None, say=print) -> None:
                    + (f"; too short: {short}" if short else ""))
 
 
-def run_forever(cfg: dict, stop: threading.Event | None = None,
-                trigger: threading.Event | None = None, say=print) -> None:
-    """Refresh now, then every ``refresh_hours`` or whenever *trigger* is set.
-    The alert checks (``alerts.py``, every ``alerts.check_hours``) run in a
-    thread of their own."""
+#: How often the loop looks for a refresh requested in the store (dashboard).
+REQUEST_POLL_SECONDS = 20
+
+
+def run_forever(cfg: dict, stop: threading.Event | None = None, say=print) -> None:
+    """Refresh now, then every ``refresh_hours`` and whenever a refresh is
+    requested in the store ("refresh now" or a well added in the dashboard,
+    which may run in another process). The alert checks (``alerts.py``,
+    every ``alerts.check_hours``) run in a thread of their own."""
     from civica_forecasting.alerts import alert_config, run_notifier
 
     stop = stop or threading.Event()
-    trigger = trigger or threading.Event()
     store = Store(cfg["db"])
     if alert_config(cfg)["check_hours"]:
         threading.Thread(target=run_notifier, args=(cfg, stop, say), daemon=True,
                          name="alerts").start()
+    store.take_refresh_requests()               # this refresh covers whatever is pending
     while not stop.is_set():
         try:
             refresh(cfg, store, say)
         except Exception:
             store.log("refresh", False, traceback.format_exc()[-2000:])
-        trigger.wait(timeout=cfg["refresh_hours"] * 3600)
-        trigger.clear()
+        due = time.monotonic() + cfg["refresh_hours"] * 3600
+        while not stop.wait(timeout=REQUEST_POLL_SECONDS):
+            if time.monotonic() >= due:
+                break
+            if reasons := store.take_refresh_requests():
+                say(f"[refresh] requested: {', '.join(r for r in reasons if r) or 'refresh now'}")
+                break
 
 
 def main(argv=None) -> None:

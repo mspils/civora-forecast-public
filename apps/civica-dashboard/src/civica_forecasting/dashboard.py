@@ -1,13 +1,14 @@
 """Groundwater dashboard: wells on a map, level status, rain, forecasts.
 
-    python -m civica_forecasting.dashboard              # with the refresh loop inside
-    python -m civica_forecasting.dashboard --no-updater # read only (service runs elsewhere)
-    -> http://localhost:8050
+    python -m civica_forecasting.service                   # the refresh loop (models, data)
+    python -m civica_forecasting.dashboard                 # this page -> http://localhost:8050
+    python -m civica_forecasting.dashboard --with-service  # both in one process (quick local use)
 
 Reads only the SQLite store (``store.py``) and re-reads it every minute, so
 whatever the refresh loop (``service.py``) writes shows up without a restart.
-By default the loop runs in a background thread of this process: a refresh on
-start, then every ``refresh_hours`` (config), or on "refresh now".
+The loop is a process of its own, so the forecasts keep coming whether or not
+anyone has the page open; "refresh now" and adding a well put a request into
+the store, which the loop picks up within ``service.REQUEST_POLL_SECONDS``.
 
 ADD WELLS (second tab). Every well the service can take (``catalog.py``: the
 groundwater series with static features) on a map -- monitored ones dark
@@ -25,10 +26,27 @@ STATUS, two indicators; the map and the table colour by the chosen one.
 * Compared with the usual: the current level (mean of the last 7 days) as a
   percentile of the well's own record, for the time of year (values within
   +-15 days of the same date in earlier years; needs >= 3 such years) and
-  overall (needs >= 1 year). Class: very low < 10 % <= low < 25 % <= normal
-  <= 75 % < high <= 90 % < very high, from the time-of-year percentile where
-  it exists.
+  overall (needs >= 1 year), and of the gwl-dist long-run estimate where
+  there is one (``longrun.py``). Class: very low < 10 % <= low < 25 % <=
+  normal <= 75 % < high <= 90 % < very high, from the first of: time of
+  year, long run, overall.
 "In 2 weeks" applies either to the forecast median of step 2.
+
+LONG RUN. For wells gwl-dist has estimated (short records, the Odense
+sensors), the status cards show the level's percentile in the expected
+long-run distribution and how often the water is expected closer to the
+surface than each threshold; the distribution graph sets it against the
+observed one, month end by month end.
+
+LAYOUT. The map fills the window; the summary and the well list float over
+it on the left; a well's details open from the right on a click (marker or
+list row) and close with ✕. The graph below it sets the estimate against the
+observed distribution, the record up to each month end (all wells).
+
+STALE. A red banner lists what is not current (``health.py``): refresh steps
+without success for ``stale_after_hours``, the alert check, a forecast from
+an old ENS run. Wells without new data for ``alerts.stale_days`` are marked
+in the table, on the map and in their status.
 
 RAIN at the well's ERA5 cell (mm/day): observed (ERA5), estimated (IFS + DMI)
 up to yesterday, and the latest ECMWF ensemble (median, 10-90 %).
@@ -50,9 +68,11 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
-from dash import Dash, Input, Output, State, ctx, dash_table, dcc, html
+import plotly.io as pio
+from dash import ALL, Dash, Input, Output, State, ctx, dcc, html, no_update
 from plotly.subplots import make_subplots
 
+from civica_forecasting import health, longrun
 from civica_forecasting.alerts import (
     LEVELS,
     NO_TERRAIN,
@@ -108,7 +128,12 @@ def seasonal_percentile(gwl: pd.Series, value: float, date: pd.Timestamp,
     return 100 * float((win < value).mean()), float(value - win.mean()), years
 
 
-def status(gwl: pd.Series, fc: pd.DataFrame | None = None) -> dict:
+def status(gwl: pd.Series, fc: pd.DataFrame | None = None,
+           est: longrun.Estimate | None = None) -> dict:
+    """The "compared with the usual" indicator. Its class comes from the
+    first percentile that exists: time of year (>= 3 earlier years), the
+    gwl-dist long-run estimate (wells with a short record), the record
+    overall (>= 1 year) -- ``basis`` says which."""
     last = gwl.index.max()
     current = float(gwl[last - pd.Timedelta(days=6):].mean())
     years = (last - gwl.index.min()).days / 365.25
@@ -121,12 +146,18 @@ def status(gwl: pd.Series, fc: pd.DataFrame | None = None) -> dict:
     cutoff = last - pd.Timedelta(days=WINDOW + 30)
     out["pct_season"], out["anom_season"], out["season_years"] = seasonal_percentile(
         gwl, current, last, cutoff)
-    basis = out["pct_season"] if out["pct_season"] is not None else out["pct_overall"]
-    out["class"], out["colour"] = classify(basis)
+    out["pct_longrun"], out["longrun_bound"] = (est.percentile(current) if est is not None
+                                                else (None, ""))
+    out["basis"], out["pct_basis"] = next(((name, p) for name, p in [
+        ("time of year", out["pct_season"]), ("long run (gwl-dist)", out["pct_longrun"]),
+        ("whole record", out["pct_overall"])] if p is not None), (None, None))
+    out["class"], out["colour"] = classify(out["pct_basis"])
     out["fc_class"], out["fc_colour"], out["fc_value"] = None, None, None
     if fc is not None and not fc.empty and 2 in fc.index:
         v, date = float(fc.at[2, "median"]), fc.at[2, "target_date"]
         pct, _, _ = seasonal_percentile(gwl, v, date, cutoff)
+        if pct is None and est is not None:
+            pct = est.percentile(v)[0]
         if pct is None and years >= 1:
             pct = 100 * float((gwl < v).mean())
         out["fc_value"] = v
@@ -163,17 +194,37 @@ INDICATORS = {  # columns of Snapshot.status: class, colour, in 2 weeks: class, 
 
 
 class Snapshot:
-    def __init__(self, store: Store, acfg: dict | None = None):
+    def __init__(self, store: Store, cfg: dict | None = None):
+        cfg = cfg or {}
         self.store = store
-        self.acfg = acfg or alert_config({})
+        self.acfg = alert_config(cfg)
+        self.now = pd.Timestamp.now("UTC")
+        self.problems = health.problems(store, cfg, self.now)
+        self.longrun = longrun.from_store(store)
         self.wells = store.wells()
         self.gwl = {w: store.gwl(w) for w in self.wells.index}
         self.fc = {w: store.latest_forecast(w) for w in self.wells.index}
-        rows = {w: status(g, self.fc[w]) | self._proximity(w, g) for w, g in self.gwl.items()
-                if not g.empty}
+        self.newest_run = store.newest_forecast_run()
+        rows = {w: status(g, self.fc[w], self.longrun.get(w)) | self._proximity(w, g)
+                for w, g in self.gwl.items() if not g.empty}
         self.status = pd.DataFrame(rows).T
         self.log = store.recent_log(40)
         self.catalog = well_catalog()
+
+    def stale_days(self, w: str) -> int | None:
+        """Days without new data, if more than ``alerts.stale_days``."""
+        age = health.well_age_days(self.gwl[w])
+        return age if age is not None and age > self.acfg["stale_days"] else None
+
+    def forecast_behind_days(self, w: str) -> int | None:
+        """Days the well's latest forecast (its ENS run) is behind the newest
+        in the store, e.g. after its data stopped. That every forecast is old
+        is the banner's business (``health``)."""
+        fc, newest = self.fc[w], self.newest_run
+        if fc.empty or newest is None:
+            return None
+        behind = (newest - pd.Timestamp(fc.attrs["ens_run"])).days
+        return behind if behind > 0 else None
 
     def thresholds(self, w: str) -> list[float]:
         return thresholds_for(self.acfg, w)
@@ -237,31 +288,122 @@ def _near_text(s) -> str:
     return f"{s['depth_now']:.2f} m below ground ({s['latest_date']})"
 
 
+def _longrun_pct(s) -> str:
+    """'31 %', '< 5 %' (below the lowest estimated quantile) or '–'."""
+    if s["pct_longrun"] is None:
+        return "–"
+    return f"{s['longrun_bound']}{s['pct_longrun']:.0f} %".lstrip()
+
+
+
+# ---------------------------------------------------------------------------
+# Look: figure chrome, status glyphs
+# ---------------------------------------------------------------------------
+FONT = 'system-ui, -apple-system, "Segoe UI", sans-serif'
+INK, INK_2, MUTED, GRID, AXIS, SURFACE = ("#0b0b0b", "#52514e", "#898781", "#ecebe6",
+                                          "#c3c2b7", "#fcfcfb")
+pio.templates["gwl"] = go.layout.Template(layout=go.Layout(
+    font=dict(family=FONT, size=12, color=INK_2),
+    paper_bgcolor=SURFACE, plot_bgcolor=SURFACE,
+    xaxis=dict(gridcolor=GRID, linecolor=AXIS, showline=True, zeroline=False,
+               tickfont=dict(color=MUTED)),
+    yaxis=dict(gridcolor=GRID, zeroline=False, tickfont=dict(color=MUTED),
+               title=dict(font=dict(color=INK_2, size=12))),
+    hoverlabel=dict(bgcolor="#ffffff", bordercolor="#e1e0d9",
+                    font=dict(family=FONT, color=INK, size=12)),
+    legend=dict(orientation="h", x=0, xanchor="left", y=1.0, yanchor="bottom",
+                font=dict(size=12, color=INK_2), bgcolor="rgba(0,0,0,0)"),
+    margin=dict(l=60, r=16, t=8, b=32),
+))
+TEMPLATE = "gwl"
+
+# a shape per class, so a status never rests on its colour alone
+GLYPHS = {"ok": "●", "watch": "▲", "warning": "◆", "alarm": "■",
+          "very low": "▼▼", "low": "▼", "normal": "●", "high": "▲", "very high": "▲▲"}
+
+
+def _tint(colour: str, alpha: float = 0.16) -> str:
+    c = colour.lstrip("#")
+    return f"rgba({int(c[0:2], 16)},{int(c[2:4], 16)},{int(c[4:6], 16)},{alpha})"
+
+
+def pill(label: str | None, colour: str | None, large: bool = False,
+         text: str | None = None) -> html.Span:
+    """A class as glyph + label (or *text*) on a tint of its colour; '–'
+    without one."""
+    if not label:
+        return html.Span("–", className="card-note")
+    return html.Span([html.Span(GLYPHS.get(label, "○"), className="glyph",
+                                style={"color": colour}), text or label],
+                     className="pill lg" if large else "pill",
+                     style={"background": _tint(colour or MUTED)})
+
+
+# ---------------------------------------------------------------------------
+# Figures
+# ---------------------------------------------------------------------------
+def _zoom(lats, lons, px: int = 700) -> float:
+    """A map zoom that fits the points into about *px* pixels."""
+    span = max(float(np.ptp(lons)), 1.8 * float(np.ptp(lats)), 0.01)
+    return float(np.clip(np.log2(px * 360 / (256 * span)) - 0.4, 4, 13))
+
+
+def _markers(fig, lats, lons, ids, colours, sizes, hover, selected=None, sel_latlon=None):
+    """Map markers with a white halo, and a dark ring under the selected one
+    (Scattermap markers have no outline of their own)."""
+    if selected is not None and sel_latlon is not None:
+        fig.add_trace(go.Scattermap(lat=[sel_latlon[0]], lon=[sel_latlon[1]], mode="markers",
+                                    customdata=[selected], hoverinfo="skip",
+                                    marker=dict(size=max(sizes) + 12, color=INK, opacity=0.85)))
+    fig.add_trace(go.Scattermap(lat=lats, lon=lons, mode="markers", customdata=ids,
+                                hoverinfo="skip",
+                                marker=dict(size=[s + 4 for s in sizes], color="#ffffff")))
+    fig.add_trace(go.Scattermap(lat=lats, lon=lons, mode="markers", customdata=ids,
+                                hovertext=hover, hoverinfo="text",
+                                marker=dict(size=sizes, color=colours)))
+
+
 def map_figure(snap: Snapshot, selected: str | None, mode: str) -> go.Figure:
+    """The wells on the full-window background map, coloured by *mode*."""
     st, locs = snap.status, snap.wells.loc[snap.status.index]
     _, colour, _, _ = INDICATORS[mode]
-    hover = [f"<b>{w}</b> · {snap.label(w)}"
-             f"<br>surface: <b>{s['near_class']}</b>, {_near_text(s)}"
-             f"<br>vs usual: <b>{s['class']}</b>, time of year {_fmt(s['pct_season'], ' %', 0)}"
-             f"<br>in 2 weeks: {s['fc_near_class'] or '–'} · {s['fc_class'] or '–'}"
-             for w, s in st.iterrows()]
+
+    def hover_text(w, s) -> str:
+        stale = snap.stale_days(w)
+        return (f"<b>{w}</b> · {snap.label(w)}"
+                + (f"<br><b>no new data for {stale} days</b>" if stale else "")
+                + f"<br>surface: <b>{s['near_class']}</b>, {_near_text(s)}"
+                f"<br>vs usual: <b>{s['class']}</b>"
+                + f"<br>in 2 weeks: {s['fc_near_class'] or '–'} · {s['fc_class'] or '–'}"
+                + "<br><i>click for details</i>")
+
     fig = go.Figure()
-    if selected in st.index:                          # dark ring under the selected marker
-        fig.add_trace(go.Scattermap(
-            lat=[locs.at[selected, "lat"]], lon=[locs.at[selected, "lon"]], mode="markers",
-            customdata=[selected], hoverinfo="skip",
-            marker=dict(size=30, color="#222", opacity=0.9)))
-    fig.add_trace(go.Scattermap(
-        lat=locs.lat, lon=locs.lon, mode="markers", customdata=list(st.index),
-        hovertext=hover, hoverinfo="text",
-        marker=dict(size=[22 if w == selected else 14 for w in st.index],
-                    color=list(st[colour]), opacity=0.95)))
+    _markers(fig, locs.lat, locs.lon, list(st.index), list(st[colour]),
+             [18 if w == selected else 14 for w in st.index],
+             [hover_text(w, s) for w, s in st.iterrows()], selected,
+             (locs.at[selected, "lat"], locs.at[selected, "lon"]) if selected in st.index else None)
+    # A fixed view, the same whatever is selected: centred on all wells, and
+    # once the user pans or zooms, uirevision keeps their view (selecting a
+    # well never moves the map).
     fig.update_layout(
-        map=dict(style="open-street-map", zoom=9,
+        template=TEMPLATE, autosize=True, margin=dict(l=0, r=0, t=0, b=0), showlegend=False,
+        map=dict(style="carto-positron", zoom=_zoom(locs.lat, locs.lon),
                  center=dict(lat=float(locs.lat.mean()), lon=float(locs.lon.mean()))),
-        margin=dict(l=0, r=0, t=0, b=0), height=460, showlegend=False,
-        uirevision="map")                             # keep the user's zoom across refreshes
+        uirevision="map")
     return fig
+
+
+def _band(fig, x, lo, hi, fillcolor: str, name: str, group: str, row: int = 1, col: int = 1,
+          legend: bool = True, line_shape: str = "linear") -> None:
+    """A filled band between *lo* and *hi* as one legend item: both edges in
+    one legendgroup (the legend toggles them together) and drawn as plain
+    lines -- a short trace otherwise defaults to lines+markers and paints
+    the invisible edge with dots in the template's colours."""
+    common = dict(x=x, mode="lines", legendgroup=group, hoverinfo="skip", name=name,
+                  line=dict(width=0, shape=line_shape))
+    fig.add_trace(go.Scatter(y=hi, showlegend=False, **common), row, col)
+    fig.add_trace(go.Scatter(y=lo, fill="tonexty", fillcolor=fillcolor, showlegend=legend,
+                             **common), row, col)
 
 
 def well_figure(snap: Snapshot, w: str, rng: str, unit: str) -> go.Figure:
@@ -286,61 +428,197 @@ def well_figure(snap: Snapshot, w: str, rng: str, unit: str) -> go.Figure:
         if len(hourly) > 1.5 * max(len(obs), 1):
             obs, res = hourly, "hourly"
 
-    fig = make_subplots(rows=2, cols=1, shared_xaxes=True, row_heights=[0.62, 0.38],
-                        vertical_spacing=0.06,
-                        subplot_titles=(f"{w} — {UNITS[unit]}", "rain (mm/day)"))
+    fig = make_subplots(rows=2, cols=1, shared_xaxes=True, row_heights=[0.72, 0.28],
+                        vertical_spacing=0.05)
     band = seasonal_band(gwl, dates)
     if band is not None:
-        fig.add_trace(go.Scatter(x=dates, y=conv(band.p90), line=dict(width=0),
-                                 showlegend=False, hoverinfo="skip"), 1, 1)
-        fig.add_trace(go.Scatter(x=dates, y=conv(band.p10), fill="tonexty", line=dict(width=0),
-                                 fillcolor="rgba(120,120,120,0.18)",
-                                 name="usual range (10–90 %, time of year)"), 1, 1)
-        fig.add_trace(go.Scatter(x=dates, y=conv(band.p50), line=dict(color="#888", dash="dot", width=1),
-                                 name="usual (median)"), 1, 1)
-    fig.add_trace(go.Scatter(x=obs.index, y=conv(obs), line=dict(color="#1f4e79", width=1.6),
+        _band(fig, dates, conv(band.p10), conv(band.p90), "rgba(120,120,120,0.16)",
+              "usual 10–90 %", "usual")
+        fig.add_trace(go.Scatter(x=dates, y=conv(band.p50), mode="lines", name="usual median",
+                                 legendgroup="usual", hoverinfo="skip",
+                                 line=dict(color="#9a9a9a", dash="dot", width=1)), 1, 1)
+    fig.add_trace(go.Scatter(x=obs.index, y=conv(obs), line=dict(color="#1f4e79", width=2),
                              mode="lines" if len(obs) > 1 else "markers",
-                             name=f"observed ({res})"), 1, 1)
+                             name=f"observed ({res})",
+                             hovertemplate="%{y:.2f} m<extra>observed</extra>"), 1, 1)
     if not fc.empty:
         # anchored at the origin, so the forecast visibly continues the record
         origin = pd.Timestamp(fc.attrs["origin"])
         start_val = float(gwl[:origin].iloc[-7:].mean())
         x = [origin, *fc.target_date]
-        for lo, hi, colour, name in [
-            ("model_p10", "model_p90", "rgba(214,96,77,0.12)", "forecast incl. model uncertainty"),
-            ("p10", "p90", "rgba(214,96,77,0.30)", "forecast 10–90 % (weather ensemble)"),
+        series = lambda col: conv(pd.Series([start_val, *fc[col]]))
+        for lo, hi, colour, name, group in [
+            ("model_p10", "model_p90", "rgba(214,96,77,0.10)", "forecast incl. model", "fc_m"),
+            ("p10", "p90", "rgba(214,96,77,0.26)", "forecast 10–90 %", "fc_w"),
         ]:
             if fc[lo].notna().all():
-                fig.add_trace(go.Scatter(x=x, y=conv(pd.Series([start_val, *fc[hi]])),
-                                         line=dict(width=0), showlegend=False, hoverinfo="skip"), 1, 1)
-                fig.add_trace(go.Scatter(x=x, y=conv(pd.Series([start_val, *fc[lo]])), fill="tonexty",
-                                         line=dict(width=0), fillcolor=colour, name=name), 1, 1)
-        fig.add_trace(go.Scatter(x=x, y=conv(pd.Series([start_val, *fc["median"]])),
-                                 mode="lines+markers", line=dict(color="#d6604d"),
-                                 name=f"forecast median ({fc.attrs['model']}, ENS {fc.attrs['ens_run']})"),
-                      1, 1)
+                _band(fig, x, series(lo), series(hi), colour, name, group)
+        fig.add_trace(go.Scatter(x=x, y=series("median"), mode="lines+markers",
+                                 name="forecast median", line=dict(color="#d6604d", width=2),
+                                 marker=dict(size=7, line=dict(color=SURFACE, width=2)),
+                                 hovertemplate="%{y:.2f} m<extra>forecast</extra>"), 1, 1)
     _threshold_lines(fig, snap, w, unit, obs, fc)
     rain = snap.store.rain(cell, start)
-    for src, colour, name in [("era5", "#4393c3", "rain observed (ERA5)"),
-                              ("estimate", "#92c5de", "rain estimated (IFS + DMI)")]:
+    for src, colour, name in [("era5", "#4393c3", "rain observed"),
+                              ("estimate", "#92c5de", "rain estimated")]:
         r = rain[rain.source == src].mm
         if len(r):
-            fig.add_trace(go.Bar(x=r.index, y=r, marker_color=colour, name=name), 2, 1)
+            fig.add_trace(go.Bar(x=r.index, y=r, marker_color=colour, name=name,
+                                 marker_line_width=0,
+                                 hovertemplate="%{y:.1f} mm<extra>" + name + "</extra>"), 2, 1)
     if not rain_fc.empty:
         fig.add_trace(go.Bar(
-            x=rain_fc.index, y=rain_fc.p50, marker_color="#f4a582",
+            x=rain_fc.index, y=rain_fc.p50, marker_color="#f4a582", marker_line_width=0,
             error_y=dict(type="data", symmetric=False, array=rain_fc.p90 - rain_fc.p50,
-                         arrayminus=rain_fc.p50 - rain_fc.p10, color="#b2182b", thickness=1),
-            name=f"rain forecast (ENS {run}, median, 10–90 %)"), 2, 1)
+                         arrayminus=rain_fc.p50 - rain_fc.p10, color="#b2182b", thickness=1,
+                         width=0),
+            name="rain forecast", hovertemplate="%{y:.1f} mm<extra>rain forecast</extra>"),
+            2, 1)
     for row in (1, 2):
-        fig.add_vline(x=today, line=dict(color="#555", width=1, dash="dash"), row=row, col=1)
+        fig.add_vline(x=today, line=dict(color=MUTED, width=1), row=row, col=1)
+    fig.add_annotation(x=today, y=1, xref="x", yref="y domain", text="today", showarrow=False,
+                       yanchor="bottom", font=dict(size=11, color=MUTED))
     if unit == "depth":                               # 0 at the top: rising water goes up
         fig.update_yaxes(autorange="reversed", row=1, col=1)
+    fig.update_yaxes(title_text=UNITS[unit], row=1, col=1)
+    fig.update_yaxes(title_text="rain (mm/day)", row=2, col=1)
     fig.update_xaxes(range=[start, end + pd.Timedelta(days=1)])
-    fig.update_layout(height=640, margin=dict(l=50, r=20, t=40, b=30), bargap=0.1,
-                      legend=dict(orientation="h", y=-0.08), hovermode="x unified",
+    fig.update_layout(template=TEMPLATE, height=520, bargap=0.15, hovermode="x unified",
+                      legend=dict(y=1.01), margin=dict(t=36),
                       uirevision=f"{w}|{rng}|{unit}")  # keep zoom until well/range/unit change
     return fig
+
+
+def well_figure_note(snap: Snapshot, w: str) -> str:
+    fc = snap.fc[w]
+    if fc.empty:
+        return "no forecast yet"
+    return (f"forecast {fc.attrs['model']} from ENS {fc.attrs['ens_run']}, "
+            f"weekly from {fc.attrs['origin']}")
+
+
+DIST_Q = (0.05, 0.25, 0.5, 0.75, 0.95)
+MIN_DAYS_DIST = 28        # a month end enters the history once this much record precedes it
+DIST_MONTHS = 12          # month ends shown: more boxes get unreadable
+
+
+def month_end_cutoff(today: pd.Timestamp | None = None) -> pd.Timestamp:
+    """The first day of this month: the observed distribution uses the
+    record before it, so it changes once a month, not with every refresh."""
+    return (today or pd.Timestamp.now()).normalize().replace(day=1)
+
+
+def observed_history(gwl: pd.Series, cutoff: pd.Timestamp) -> pd.DataFrame:
+    """Quantiles DIST_Q of the record up to each month end before *cutoff*
+    (index: month end; one column per quantile)."""
+    g = gwl[gwl.index < cutoff]
+    ends = pd.date_range(g.index.min(), cutoff, freq="ME", inclusive="left") if len(g) else []
+    rows = {}
+    for m in ends:
+        v = g[:m].to_numpy()
+        if len(v) >= MIN_DAYS_DIST:
+            rows[m] = np.quantile(v, DIST_Q)
+    return pd.DataFrame.from_dict(rows, orient="index", columns=list(DIST_Q))
+
+
+def _box(fig, x, q05, q25, q50, q75, q95, colour: str, name: str, col: int = 1) -> None:
+    """Precomputed boxes: 25-75 % box, 5-95 % whiskers, median line. In
+    depth the values run the other way, hence the min / max."""
+    q05, q25, q50, q75, q95 = (np.atleast_1d(np.asarray(v, dtype=float))
+                               for v in (q05, q25, q50, q75, q95))
+    fig.add_trace(go.Box(
+        x=x, lowerfence=np.minimum(q05, q95), upperfence=np.maximum(q05, q95),
+        q1=np.minimum(q25, q75), q3=np.maximum(q25, q75), median=q50,
+        name=name, marker_color=colour, line=dict(width=1.5), fillcolor=_tint(colour, 0.25),
+        boxpoints=False, whiskerwidth=0.5, hoverinfo="y"), 1, col)
+
+
+def distribution_figure(snap: Snapshot, w: str, unit: str) -> go.Figure:
+    """Expected (gwl-dist) against observed distribution. Left: one box per
+    month end -- the record up to then (last DIST_MONTHS month ends) -- and
+    the expected long run beside them; right: both as the share of the time
+    the water stands higher than a level, for the record to the last month
+    end."""
+    unit = snap.unit_for(w, unit)
+    conv = lambda v: snap.convert(w, np.asarray(v, dtype=float), unit)
+    gwl, est = snap.gwl[w], snap.longrun.get(w)
+    cutoff = month_end_cutoff()
+    hist = observed_history(gwl, cutoff).iloc[-DIST_MONTHS:]
+    obs = np.sort(gwl[gwl.index < cutoff].to_numpy())
+    fig = make_subplots(rows=1, cols=2, shared_yaxes=True, column_widths=[0.62, 0.38],
+                        horizontal_spacing=0.05,
+                        subplot_titles=("record up to each month end",
+                                        "share of the time the water stands higher"))
+    for a, x in zip(fig.layout.annotations, (0.0, 0.62 + 0.05), strict=True):
+        a.update(x=x, xanchor="left", font=dict(size=12, color=INK_2))
+    blue, purple = "#1f4e79", "#762a83"
+    labels = [f"{m:%b %y}" for m in hist.index]
+    if len(hist):
+        _box(fig, labels, *(conv(hist[q]) for q in DIST_Q), blue, "observed")
+    if est is not None:
+        _box(fig, ["expected"], *(conv(est.level(q)) for q in DIST_Q), purple,
+             "expected long run")
+        # the month the estimate's record ended in
+        made = next((lab for m, lab in zip(hist.index, labels, strict=True)
+                     if m >= est.stub_end), None)
+        if made is not None:
+            fig.add_vline(x=made, line=dict(color=purple, width=1, dash="dot"), row=1, col=1)
+            fig.add_annotation(x=made, y=1, xref="x", yref="y domain", yanchor="bottom",
+                               xanchor="left", showarrow=False, text=" estimate made",
+                               font=dict(color=purple, size=11))
+    fig.update_xaxes(type="category", categoryorder="array",
+                     categoryarray=labels + (["expected"] if est is not None else []),
+                     tickangle=0, row=1, col=1)
+    if len(obs):
+        share = 1 - np.arange(len(obs)) / len(obs)          # share of days >= each value
+        fig.add_trace(go.Scatter(x=share, y=conv(obs), mode="lines", showlegend=False,
+                                 line=dict(color=blue, width=2), name="observed",
+                                 hovertemplate="%{x:.0%} of observed days higher than %{y:.2f}"
+                                               "<extra></extra>"), 1, 2)
+    if est is not None:
+        cdf = est.cdf()
+        fig.add_trace(go.Scatter(x=1 - cdf.to_numpy(), y=conv(cdf.index), mode="lines",
+                                 showlegend=False, name="expected",
+                                 line=dict(color=purple, width=2, dash="dot"),
+                                 hovertemplate="%{x:.0%} of the time higher than %{y:.2f} "
+                                               "(expected)<extra></extra>"), 1, 2)
+    terrain = snap.terrain(w)
+    if terrain is not None:
+        shown = [conv(obs)] + ([conv(est.quantiles.to_numpy())] if est is not None else [])
+        vals = np.concatenate(shown)
+        vals = vals[np.isfinite(vals)]
+        if len(vals):
+            lo, hi = vals.min(), vals.max()
+            pad = max(0.3, 0.2 * (hi - lo))
+            for depth, (label, colour) in zip(snap.thresholds(w), LEVELS[1:], strict=True):
+                y = depth if unit == "depth" else terrain - depth
+                if lo - pad <= y <= hi + pad:
+                    for col in (1, 2):
+                        fig.add_hline(y=y, line={"color": colour, "width": 1, "dash": "dot"},
+                                      row=1, col=col,
+                                      **({"annotation_text": f"{label} · {depth:g} m",
+                                          "annotation_position": "top right",
+                                          "annotation_font": dict(color=INK_2, size=11)}
+                                         if col == 2 else {}))
+    if unit == "depth":
+        fig.update_yaxes(autorange="reversed")
+    fig.update_yaxes(title_text=UNITS[unit], row=1, col=1)
+    fig.update_xaxes(range=[0, 1], tickformat=".0%", row=1, col=2)
+    fig.update_layout(template=TEMPLATE, height=380, hovermode="closest", boxgap=0.35,
+                      margin=dict(t=56), legend=dict(y=1.08),
+                      uirevision=f"dist|{w}|{unit}")
+    return fig
+
+
+def distribution_note(snap: Snapshot, w: str) -> str:
+    cutoff = month_end_cutoff()
+    n = int((snap.gwl[w].index < cutoff).sum())
+    est = snap.longrun.get(w)
+    obs = (f"{n} days to {(cutoff - pd.Timedelta(days=1)).date()}, updated at each month end"
+           if n else "no complete month yet")
+    return (f"boxes 25–75 %, whiskers 5–95 %, line: median · {obs}"
+            + (f" · expected: gwl-dist {est.model} from {est.stub_start:%Y-%m-%d}–"
+               f"{est.stub_end:%Y-%m-%d}" if est is not None else " · no gwl-dist estimate"))
 
 
 def _threshold_lines(fig, snap: Snapshot, w: str, unit: str, obs: pd.Series,
@@ -364,125 +642,198 @@ def _threshold_lines(fig, snap: Snapshot, w: str, unit: str, obs: pd.Series,
         y = depth if unit == "depth" else terrain - depth
         if lo - pad <= y <= hi + pad:
             fig.add_hline(y=y, line={"color": colour, "width": 1, "dash": "dot"}, row=1, col=1,
-                          annotation_text=f"{label}: {depth:g} m below ground",
-                          annotation_position="top left", annotation_font_color=colour)
+                          annotation_text=f"{label} · {depth:g} m below ground",
+                          annotation_position="top left",
+                          annotation_font=dict(color=INK_2, size=11))
 
 
-def status_block(snap: Snapshot, w: str, unit: str, mode: str) -> html.Div:
-    if w not in snap.status.index:
-        return html.Div(f"{w} · {snap.label(w)}: no data yet — it is fetched at the next refresh.")
-    s = snap.status.loc[w]
-    depth = snap.unit_for(w, unit) == "depth"
-    badge = lambda text, colour: html.Span(text, style={
-        "background": colour, "color": "white", "padding": "3px 9px",
-        "borderRadius": "4px", "fontWeight": "bold", "marginRight": "8px"})
-
-    def badges(ind):
-        cls, colour, fc_cls, fc_colour = INDICATORS[ind]
-        parts = [badge(s[cls], s[colour])]
-        if s[fc_cls]:
-            parts += ["→ in 2 weeks ", badge(s[fc_cls], s[fc_colour])]
-        return parts
-
-    head = {"fontWeight": "bold", "marginRight": "10px", "display": "inline-block",
-            "minWidth": "170px"}
-    thr = snap.thresholds(w)
-    surface = html.Div([
-        html.Div([html.Span("distance to surface", style=head), *badges("surface")]),
-        html.Div(
-            f"{_near_text(s)}; in 2 weeks {_fmt(s['fc_depth'], ' m')} (forecast median). "
-            f"watch < {thr[0]:g}, warning < {thr[1]:g}, alarm < {thr[2]:g} m"
-            if s["depth_now"] is not None else
-            "no terrain level for this well, so no distance to the surface",
-            style={"marginTop": "4px", "color": "#333"}),
-    ], style={"marginTop": "10px"})
-    what = "m below ground" if depth else "m DVR90"
-    usual = html.Div([
-        html.Div([html.Span("compared with the usual", style=head), *badges("usual")]),
-        html.Div([
-            (f"{_value(snap, w, s['current'], unit):.2f} {what} "
-             f"(7-day mean to {s['last_date']}), record {s['years']:.1f} years"),
-            html.Br(),
-            (f"time of year: {_fmt(s['pct_season'], ' %', 0)} percentile, "
-             f"{_fmt(_value(snap, w, s['anom_season'], unit, anomaly=True), ' m', sign=True)} "
-             f"vs usual ({s['season_years']} earlier years)")
-            if s["pct_season"] is not None else
-            f"time of year: needs ≥ {MIN_YEARS_SEASONAL} earlier years (has {s['season_years']})",
-            html.Br(),
-            (f"overall: {_fmt(s['pct_overall'], ' %', 0)} percentile, "
-             f"{_fmt(_value(snap, w, s['anom_overall'], unit, anomaly=True), ' m', sign=True)} "
-             "vs record mean")
-            if s["pct_overall"] is not None else "overall: needs ≥ 1 year of record",
-        ], style={"marginTop": "4px", "color": "#333"}),
-    ], style={"marginTop": "10px"})
-    site = snap.site(w)
-    return html.Div([
-        html.Div([html.B(f"{w} · {snap.label(w)}"), f" · {site}" if site else ""]),
-        *([surface, usual] if mode == "surface" else [usual, surface]),
-    ])
+# ---------------------------------------------------------------------------
+# Page parts
+# ---------------------------------------------------------------------------
+def _card(title: str, *children, note=None, extra=None, flush: bool = False) -> html.Div:
+    # `is not None`: an empty component is falsy, and dropping one that
+    # carries a callback id stops the page's callbacks altogether
+    head = html.Div([html.Div([html.H3(title, className="card-title"),
+                               html.Div(note, className="card-note") if note is not None
+                               else None]),
+                     extra], className="card-head")
+    return html.Div([head, *children], className="card flush" if flush else "card")
 
 
-TABLE_COLUMNS = ["well", "DGU", "now", "in 2 weeks", "value", "as of", "time of year",
-                 "overall", "record"]
+def tiles(snap: Snapshot, cfg: dict) -> list:
+    """The summary row: wells by class, the one closest to the surface,
+    the newest measurement, the forecast run."""
+    st = snap.status
+
+    def tile(label, value, sub):
+        return html.Div([html.Div(label, className="tile-label"),
+                         html.Div(value, className="tile-value"),
+                         html.Div(sub, className="tile-sub")], className="card")
+
+    counts = st.near_class.value_counts()
+    by_class = [pill(lvl, colour, text=f"{counts[lvl]} {lvl}")
+                for lvl, colour in [*LEVELS[::-1], NO_TERRAIN] if lvl in counts]
+    depth = st.depth_now.dropna().astype(float)
+    closest = (tile("Closest to the surface", f"{depth.min():.2f} m",
+                    f"{depth.idxmin()} · {snap.label(depth.idxmin())}")
+               if len(depth) else tile("Closest to the surface", "–", "no terrain levels"))
+    stale = [w for w in st.index if snap.stale_days(w)]
+    newest = max(st.latest_date)
+    run = snap.newest_run
+    models = ", ".join(m["name"] for m in cfg.get("models", [])) or "–"
+    return [
+        tile("Wells monitored", str(len(st)), by_class),
+        closest,
+        tile("Newest measurement", str(newest),
+             f"{len(stale)} without new data for > {snap.acfg['stale_days']} days"
+             if stale else "all wells current"),
+        tile("Forecast", str(run.date()) if run is not None else "–",
+             f"ECMWF ensemble run · {models}"),
+    ]
 
 
-def table_rows(snap: Snapshot, unit: str, mode: str) -> list[dict]:
-    cls, _, fc_cls, _ = INDICATORS[mode]
-    rows = []
-    for w, s in snap.status.iterrows():
-        rows.append({
-            "id": w, "well": w, "DGU": snap.label(w).removeprefix("DGU "),
-            "now": s[cls], "in 2 weeks": s[fc_cls] or "–",
-            # the latest day, as the distance to surface is
-            "value": _fmt(_value(snap, w, s["latest"], unit)), "as of": str(s["latest_date"]),
-            "time of year": f"{_fmt(s['pct_season'], ' %', 0)} "
-                            f"({_fmt(_value(snap, w, s['anom_season'], unit, anomaly=True), ' m', sign=True)})",
-            "overall": f"{_fmt(s['pct_overall'], ' %', 0)} "
-                       f"({_fmt(_value(snap, w, s['anom_overall'], unit, anomaly=True), ' m', sign=True)})",
-            "record": f"{s['years']:.1f} y",
-        })
-    return rows
-
-
-def table_style(selected: str | None) -> list[dict]:
-    classes = [(label, colour) for _, label, colour in CLASSES] + [TOO_SHORT, *LEVELS, NO_TERRAIN]
-    style = [{"if": {"filter_query": f'{{{col}}} = "{label}"', "column_id": col},
-              "color": colour, "fontWeight": "bold"}
-             for col in ("now", "in 2 weeks") for label, colour in classes]
-    if selected:
-        style.append({"if": {"filter_query": f'{{id}} = "{selected}"'},
-                      "backgroundColor": "#dde8f7"})
-    return style
-
-
-def info_line(snap: Snapshot) -> list:
-    log = snap.log
-    out = []
-    refresh = log[log.step != "alerts"]
-    if refresh.empty:
-        out.append("no refresh yet")
+def well_list(snap: Snapshot, selected: str | None, unit: str, mode: str) -> html.Table:
+    """Every well as a clickable row: the chosen indicator now and in two
+    weeks, and the latest value. Ordered by urgency: closest to the surface,
+    or furthest from the usual."""
+    cls, colour, fc_cls, fc_colour = INDICATORS[mode]
+    st = snap.status
+    if mode == "surface":
+        order = st.depth_now.astype(float).fillna(np.inf).sort_values().index
     else:
-        last = refresh.time.iloc[0]
-        run = refresh[refresh.step == "ens"].message.head(1)
-        # failures of the latest refresh only: everything since its first step
-        since = (refresh.loc[refresh.step == "gwl", "time"].max()
-                 if (refresh.step == "gwl").any() else refresh.time.min())
-        failed = refresh[(refresh.ok == 0) & (refresh.time >= since)]
-        out.append(f"last refresh step {last} UTC")
-        if len(run):
-            out.append(" · " + run.iloc[0].split(",")[0])
-        if len(failed):
-            out.append(html.Span(" · failed: " + "; ".join(f"{r.step}: {r.message[:120]}"
-                                                         for r in failed.itertuples()),
-                                 style={"color": "#b2182b"}))
-    checks = log[log.step == "alerts"]
-    if len(checks):
-        r = checks.iloc[0]
-        out.append(html.Span(f" · alerts {r.time} UTC: {r.message[:120]}",
-                             style={} if r.ok else {"color": "#b2182b"}))
+        order = (st.pct_basis.astype(float) - 50).abs().fillna(-1).sort_values(
+            ascending=False).index
+    head = html.Tr([html.Th("Well"), html.Th("Now"), html.Th("In 2 weeks"),
+                    html.Th("Depth" if unit == "depth" else "Level", style={"textAlign": "right"})])
+    rows = []
+    for w in order:
+        s = st.loc[w]
+        stale = snap.stale_days(w)
+        value = _value(snap, w, s["latest"], unit)
+        rows.append(html.Tr([
+            html.Td([html.Div(w, className="id"),
+                     html.Div([snap.label(w).removeprefix("DGU "),
+                               html.Span(f"  ⚠ {stale} d old", className="stale") if stale
+                               else None], className="sub")]),
+            html.Td(pill(s[cls], s[colour])),
+            html.Td(pill(s[fc_cls], s[fc_colour])),
+            html.Td(f"{value:.2f} m" if value is not None else "–", className="num"),
+        ], id={"type": "well-row", "index": w},
+            className="row selected" if w == selected else "row"))
+    return html.Table([html.Thead(head), html.Tbody(rows)], className="well-list")
+
+
+def well_head(snap: Snapshot, w: str) -> html.Div:
+    site = snap.site(w)
+    return html.Div([html.H2(w), html.Span(" · ".join(filter(None, [snap.label(w), site])),
+                                          className="sub")], className="well-head")
+
+
+def well_warnings(snap: Snapshot, w: str) -> list:
+    out = []
+    if (d := snap.stale_days(w)) is not None:
+        out.append(f"⚠ No new data for {d} days (last {snap.status.at[w, 'latest_date']}).")
+    if (d := snap.forecast_behind_days(w)) is not None:
+        out.append(f"⚠ Its forecast is from ENS run {snap.fc[w].attrs['ens_run']}, {d} days "
+                   "behind the other wells' (too little recent data?).")
+    return [html.Div(t, className="warning-line") for t in out]
+
+
+def surface_card(snap: Snapshot, w: str, s) -> html.Div:
+    thr = snap.thresholds(w)
+    if s["depth_now"] is None:
+        return _card("Distance to surface", html.Div(
+            "No surveyed terrain level for this well, so no distance to the surface.",
+            className="small"), extra=pill(*NO_TERRAIN, large=True))
+    kv = [html.Span("In 2 weeks", className="k"),
+          html.Span([f"{_fmt(s['fc_depth'], ' m')}  ", pill(s["fc_near_class"],
+                                                             s["fc_near_colour"])]),
+          html.Span("Thresholds", className="k"),
+          html.Span(f"watch < {thr[0]:g} · warning < {thr[1]:g} · alarm < {thr[2]:g} m")]
+    body = [html.Div([html.Span(f"{s['depth_now']:.2f}", className="big"),
+                      html.Span("m below ground", className="big-unit")]),
+            html.Div(f"daily mean, {s['latest_date']}", className="big-sub"),
+            html.Div(kv, className="kv")]
+    est = snap.longrun.get(w)
+    shares = [(d, est.p_within(d, snap.terrain(w))) for d in thr] if est is not None else []
+    shares = [(d, p) for d, p in shares if p is not None]
+    if shares:
+        body += [html.Div(className="divider"),
+                 html.Div("Expected long run (gwl-dist): share of the time closer than",
+                          className="small"),
+                 html.Div([html.Div([
+                     html.Span([html.Span(GLYPHS[lvl] + " ", style={"color": colour}),
+                                f"{lvl} {d:g} m"]),
+                     html.Div(html.Div(style={"width": f"{100 * p:.0f}%", "background": colour}),
+                              className="meter"),
+                     html.Span(f"{100 * p:.0f} %", style={"textAlign": "right"}),
+                 ], className="meter-row") for (d, p), (lvl, colour) in zip(
+                     shares, LEVELS[1:], strict=False)], className="meters")]
+    return _card("Distance to surface", *body,
+                 extra=pill(s["near_class"], s["near_colour"], large=True))
+
+
+def usual_card(snap: Snapshot, w: str, s, unit: str) -> html.Div:
+    what = "m below ground" if snap.unit_for(w, unit) == "depth" else "m DVR90"
+    anomaly = lambda a: _fmt(_value(snap, w, a, unit, anomaly=True), " m", sign=True)
+    kv = [
+        ("Current level", f"{_value(snap, w, s['current'], unit):.2f} {what} (7-day mean)"),
+        ("Time of year", f"{s['pct_season']:.0f} %, {anomaly(s['anom_season'])} vs usual "
+                         f"({s['season_years']} years)" if s["pct_season"] is not None
+         else f"needs ≥ {MIN_YEARS_SEASONAL} earlier years (has {s['season_years']})"),
+        ("Long run (gwl-dist)", _longrun_pct(s) if s["pct_longrun"] is not None
+         else "no estimate"),
+        ("Whole record", f"{s['pct_overall']:.0f} %, {anomaly(s['anom_overall'])} vs mean"
+         if s["pct_overall"] is not None else "needs ≥ 1 year"),
+        ("Record", f"{s['years']:.1f} years"),
+        ("In 2 weeks", pill(s["fc_class"], s["fc_colour"])),
+    ]
+    pct = s["pct_basis"]
+    body = [html.Div([html.Span(f"{pct:.0f}" if pct is not None else "–", className="big"),
+                      html.Span("% percentile" if pct is not None else "", className="big-unit")]),
+            html.Div(f"of the {s['basis']}" if s["basis"] else
+                     "record too short for a comparison", className="big-sub"),
+            html.Div([x for k, v in kv for x in (html.Span(k, className="k"), html.Span(v))],
+                     className="kv")]
+    est = snap.longrun.get(w)
+    if est is not None:
+        q = lambda p: _value(snap, w, est.level(p), unit)
+        lo, hi = sorted([q(0.05), q(0.95)])
+        body += [html.Div(className="divider"), html.Div(
+            f"Expected long run: median {q(0.5):.2f}, 5–95 % {lo:.2f}–{hi:.2f} {what} "
+            f"(gwl-dist {est.model}, from {est.stub_start:%Y-%m-%d}–{est.stub_end:%Y-%m-%d})",
+            className="small")]
+    return _card("Compared with the usual", *body, extra=pill(s["class"], s["colour"], large=True))
+
+
+def stale_banner(snap: Snapshot) -> html.Div | None:
+    """What is not current (``health.problems``) -- above everything, since
+    the page otherwise looks the same with week-old data."""
+    if not snap.problems:
+        return None
+    return html.Div([
+        html.B("⚠ Not current — what you see may be out of date"),
+        html.Ul([html.Li(p.text(snap.now)) for p in snap.problems]),
+    ], className="banner")
+
+
+def meta_line(snap: Snapshot) -> str:
+    log = snap.log
+    refresh = log[log.step != "alerts"]
+    parts = [f"last refresh {pd.Timestamp(refresh.time.iloc[0]):%Y-%m-%d %H:%M} UTC"
+             if len(refresh) else "no refresh yet"]
     if not snap.acfg["mail"]["smtp_host"]:
-        out.append(" · alert mails off (no smtp_host): events only logged")
-    return out
+        parts.append("alert mails off")
+    return " · ".join(parts)
+
+
+def log_table(snap: Snapshot) -> html.Table:
+    return html.Table([html.Tr([
+        html.Td(f"{pd.Timestamp(r.time):%m-%d %H:%M}", style={"whiteSpace": "nowrap"}),
+        html.Td(r.step, style={"whiteSpace": "nowrap"}),
+        html.Td("ok" if r.ok else "failed", className="" if r.ok else "fail"),
+        html.Td((r.message or "")[:300]),
+    ]) for r in snap.log.itertuples()], className="log")
 
 
 # ---------------------------------------------------------------------------
@@ -490,6 +841,8 @@ def info_line(snap: Snapshot) -> list:
 # ---------------------------------------------------------------------------
 CAND_COLOURS = {"monitored": "#1f4e79", "training": "#4d9221", "other": "#6f6f6f",
                 "no archive": "#c9c9c9"}
+CAND_NAMES = {"monitored": "monitored", "training": "in the models' training data",
+              "other": "other", "no archive": "not in the bulk download (may have little data)"}
 
 
 def _archive(r) -> str:
@@ -508,7 +861,7 @@ def candidate_map(cat: pd.DataFrame, monitored: set[str], selected: str | None) 
         fig.add_trace(go.Scattermap(
             lat=[cat.at[selected, "lat"]], lon=[cat.at[selected, "lon"]], mode="markers",
             customdata=[selected], hoverinfo="skip",
-            marker=dict(size=22, color="#222", opacity=0.9)))
+            marker=dict(size=24, color=INK, opacity=0.85)))
     for g in ("no archive", "other", "training", "monitored"):   # monitored on top
         sub = cat[group == g]
         hover = [f"<b>{w}</b> · {r.label}<br>{r.site + '<br>' if r.site else ''}{_archive(r)}"
@@ -519,15 +872,15 @@ def candidate_map(cat: pd.DataFrame, monitored: set[str], selected: str | None) 
             marker=dict(size=12 if g == "monitored" else 8, color=CAND_COLOURS[g],
                         opacity=0.9)))
     fig.update_layout(
-        map=dict(style="open-street-map", zoom=6, center=dict(lat=56.1, lon=10.3)),
-        margin=dict(l=0, r=0, t=0, b=0), height=560, showlegend=False,
+        template=TEMPLATE, height=640, margin=dict(l=0, r=0, t=0, b=0), showlegend=False,
+        map=dict(style="carto-positron", zoom=6.2, center=dict(lat=56.1, lon=10.6)),
         uirevision="cand-map")
     return fig
 
 
 def candidate_info(w: str | None, monitored: set[str]) -> html.Div:
     if not w:
-        return html.Div("Click a well on the map or search for it.", style={"color": "#555"})
+        return html.Div("Click a well on the map or search for it.", className="small")
     r = well_catalog().loc[w]
     rows = [
         ("well", w), ("GEUS / Jupiter", r.label), ("site", r.site or "–"),
@@ -538,116 +891,135 @@ def candidate_info(w: str | None, monitored: set[str]) -> html.Div:
          if r.in_training else "no"),
         ("position", f"{r.lat:.4f} N, {r.lon:.4f} E"),
     ]
-    table = html.Table([html.Tr([html.Td(k, style={"color": "#666", "paddingRight": "12px",
-                                                   "verticalAlign": "top"}), html.Td(v)])
-                        for k, v in rows], style={"fontSize": "14px"})
-    note = (html.Div("already monitored", style={"marginTop": "8px", "fontWeight": "bold",
+    table = html.Table([html.Tr([html.Td(k), html.Td(v)]) for k, v in rows],
+                       className="info-table")
+    note = (html.Div("already monitored", style={"marginTop": "8px", "fontWeight": 600,
                                                  "color": CAND_COLOURS["monitored"]})
-            if w in monitored else "")
+            if w in monitored else None)
     return html.Div([table, note])
 
 
 # ---------------------------------------------------------------------------
 # App
 # ---------------------------------------------------------------------------
-def build_app(store: Store, trigger: threading.Event | None = None,
-              cfg: dict | None = None) -> Dash:
+def build_app(store: Store, cfg: dict | None = None) -> Dash:
+    """Map-first: the wells' map fills the window; the summary and the well
+    list float over it on the left, and a well's details slide in from the
+    right when it is clicked (marker or list row) and close with ✕. "Add
+    wells" switches the whole page to the candidate map."""
     from dash.exceptions import PreventUpdate
 
-    acfg = alert_config(cfg or {})
+    cfg = cfg or {}
 
-    app = Dash(__name__, title="GWL dashboard")
+    app = Dash(__name__, title="Groundwater monitoring")
     wells0 = list(store.wells().index)
-    radio = {"inline": True, "inputStyle": {"marginRight": "4px"},
-             "labelStyle": {"marginRight": "14px"}}
-    side = {"flex": "1 1 380px", "minWidth": "300px"}
-    row = {"display": "flex", "gap": "16px", "flexWrap": "wrap", "marginTop": "8px"}
-    monitoring = html.Div([
-        html.Div([
-            html.Div([dcc.Graph(id="map", config={"scrollZoom": True})], style=side),
-            html.Div([
-                dcc.Dropdown(wells0, wells0[0] if wells0 else None, id="well", clearable=False),
-                html.Div([
-                    html.Span("status by: ", style={"marginRight": "8px", "color": "#555"}),
-                    dcc.RadioItems([{"label": "distance to surface", "value": "surface"},
-                                    {"label": "compared with the usual", "value": "usual"}],
-                                   "surface", id="indicator", **radio),
-                ], style={"display": "flex", "alignItems": "center", "marginTop": "8px"}),
-                html.Div(id="status", style={"margin": "8px 0 12px"}),
-                dash_table.DataTable(
-                    id="table", columns=[{"name": c, "id": c} for c in TABLE_COLUMNS],
-                    data=[], sort_action="native", style_as_list_view=True,
-                    style_cell={"fontFamily": "system-ui, sans-serif", "fontSize": "13px",
-                                "padding": "4px 8px", "textAlign": "left", "cursor": "pointer"},
-                    style_header={"fontWeight": "bold", "backgroundColor": "#f4f4f4"}),
-                html.Div([
-                    html.Button("refresh now", id="refresh", disabled=trigger is None),
-                    html.Span(id="msg", style={"marginLeft": "10px", "color": "#555"}),
-                ], style={"marginTop": "14px"}),
-            ], style=side),
-        ], style=row),
-        html.Div([
-            dcc.RadioItems([{"label": "last month", "value": "month"},
-                            {"label": "last year", "value": "year"},
-                            {"label": "all", "value": "all"}], "month", id="range", **radio),
-            html.Span("|", style={"margin": "0 14px", "color": "#bbb"}),
-            dcc.RadioItems([{"label": "level (m DVR90)", "value": "level"},
-                            {"label": "depth below ground", "value": "depth"}], "depth",
-                           id="unit", **radio),
-        ], style={"display": "flex", "alignItems": "center", "marginTop": "12px"}),
-        dcc.Graph(id="detail"),
-    ])
-    adding = html.Div([
-        html.Div([
-            html.Div([dcc.Graph(id="cand-map", config={"scrollZoom": True})], style=side),
-            html.Div([
-                dcc.Input(id="cand-search", debounce=True, style={"width": "100%"},
-                          placeholder="find: DK id (35163) or DGU number (145.2424, 145.2424/3)"),
-                html.Div(id="cand-found", style={"margin": "6px 0", "color": "#555"}),
-                dcc.RadioItems(id="cand-hits", options=[], value=None,
-                               labelStyle={"display": "block"},
-                               inputStyle={"marginRight": "6px"}),
-                html.Div(id="cand-info", style={"margin": "12px 0"}),
-                html.Button("add to monitoring", id="cand-add", disabled=True),
-                html.Span(id="cand-msg", style={"marginLeft": "10px", "color": "#555"}),
-                html.Div([
-                    html.Span("●", style={"color": CAND_COLOURS["monitored"]}), " monitored  ",
-                    html.Span("●", style={"color": CAND_COLOURS["training"]}),
-                    " in the models' training data  ",
-                    html.Span("●", style={"color": CAND_COLOURS["other"]}), " other  ",
-                    html.Span("●", style={"color": CAND_COLOURS["no archive"]}),
-                    " not in the bulk download (may have little or no data)",
-                ], style={"marginTop": "18px", "fontSize": "13px", "color": "#555"}),
-            ], style=side),
-        ], style=row),
-        dcc.Store(id="cand"),
-    ])
-    app.layout = html.Div([
-        html.H3("Groundwater levels", style={"margin": "8px 0"}),
-        html.Div(id="info", style={"color": "#666", "fontSize": "13px"}),
-        dcc.Tabs([dcc.Tab(monitoring, label="Monitoring", value="monitor"),
-                  dcc.Tab(adding, label="Add wells", value="add")],
-                 value="monitor", style={"marginTop": "8px"}),
-        dcc.Interval(id="tick", interval=60_000),
-    ], style={"fontFamily": "system-ui, sans-serif", "padding": "8px 16px", "maxWidth": "1400px"})
+    seg = {"inline": True, "className": "segmented"}
+    graph_cfg = {"displaylogo": False, "modeBarButtonsToRemove": ["lasso2d", "select2d"]}
 
-    @app.callback(Output("well", "value"),
-                  Input("map", "clickData"), Input("table", "active_cell"),
-                  prevent_initial_call=True)
-    def pick(click, cell):
-        if ctx.triggered_id == "map" and click:
-            return click["points"][0]["customdata"]
-        if ctx.triggered_id == "table" and cell and cell.get("row_id"):
-            return cell["row_id"]
+    monitoring = html.Div([
+        html.Div(dcc.Graph(id="map", responsive=True, style={"height": "100%"},
+                           config={"scrollZoom": True, "displayModeBar": False}),
+                 className="map-bg"),
+        html.Div([
+            html.Div(id="stale"),
+            html.Div(id="tiles", className="tiles compact"),
+            html.Div([
+                html.Div([html.H3("Wells", className="card-title"),
+                          dcc.RadioItems([{"label": "surface", "value": "surface"},
+                                          {"label": "vs usual", "value": "usual"}],
+                                         "surface", id="indicator", **seg)],
+                         className="card-head"),
+                html.Div(id="well-list"),
+                html.Div([html.Button("Refresh now", id="refresh", className="btn"),
+                          html.Span(id="msg", className="msg")], style={"marginTop": "12px"}),
+            ], className="card"),
+            html.Details([html.Summary("Refresh log"), html.Div(id="log")], className="footer"),
+        ], className="panel panel-left"),
+        html.Div([
+            html.Div([html.Div(id="well-head"),
+                      html.Button("✕", id="drawer-close", className="btn icon",
+                                  title="close the details")], className="drawer-head"),
+            html.Div([
+                dcc.RadioItems([{"label": "last month", "value": "month"},
+                                {"label": "last year", "value": "year"},
+                                {"label": "all", "value": "all"}], "month", id="range", **seg),
+                dcc.RadioItems([{"label": "depth below ground", "value": "depth"},
+                                {"label": "level (m DVR90)", "value": "level"}], "depth",
+                               id="unit", **seg),
+            ], className="controls"),
+            html.Div(id="well-warnings", className="warnings"),
+            html.Div(id="status", className="cards-2"),
+            _card("Level, forecast and rain", dcc.Graph(id="detail", config=graph_cfg),
+                  note=html.Span(id="detail-note")),
+            _card("Distribution: expected against observed",
+                  dcc.Graph(id="dist", config=graph_cfg), note=html.Span(id="dist-note")),
+        ], id="drawer", className="panel drawer closed"),
+    ], id="view-monitor")
+    adding = html.Div([
+        html.Div(_card(
+            "Find a well",
+            dcc.Input(id="cand-search", debounce=True, className="input",
+                      placeholder="DK id (35163) or DGU number (145.2424, 145.2424/3)"),
+            html.Div(id="cand-found", className="card-note", style={"margin": "6px 0"}),
+            dcc.RadioItems(id="cand-hits", options=[], value=None,
+                           labelStyle={"display": "block", "fontSize": "13px"},
+                           inputStyle={"marginRight": "6px"}),
+            html.Div(id="cand-info", style={"margin": "12px 0"}),
+            html.Div([html.Button("Add to monitoring", id="cand-add", className="btn primary",
+                                  disabled=True),
+                      html.Span(id="cand-msg", className="msg")]),
+            html.Div([html.Span([html.Span(className="dot", style={"background": c}),
+                                 CAND_NAMES[g]]) for g, c in CAND_COLOURS.items()],
+                     className="legend-row"),
+        ), className="sidebar"),
+        _card("Candidate wells", dcc.Graph(id="cand-map", config={"scrollZoom": True}),
+              note="every groundwater series with static features", flush=True),
+        dcc.Store(id="cand"),
+    ], id="view-add", className="layout page", style={"display": "none"})
+    app.layout = html.Div([
+        html.Div([
+            html.H1("Groundwater monitoring"),
+            dcc.RadioItems([{"label": "Monitoring", "value": "monitor"},
+                            {"label": "Add wells", "value": "add"}], "monitor", id="view",
+                           inline=True, className="nav"),
+            html.Div(id="meta", className="meta"),
+        ], className="topbar"),
+        monitoring,
+        adding,
+        dcc.Store(id="well", data=wells0[0] if wells0 else None),
+        dcc.Store(id="drawer-open", data=False),
+        dcc.Interval(id="tick", interval=60_000),
+    ], className="app")
+
+    @app.callback(Output("view-monitor", "style"), Output("view-add", "style"),
+                  Input("view", "value"))
+    def switch_view(view):
+        hide = {"display": "none"}
+        return (None, hide) if view == "monitor" else (hide, None)
+
+    @app.callback(Output("well", "data"), Output("drawer-open", "data"),
+                  Input("map", "clickData"), Input({"type": "well-row", "index": ALL}, "n_clicks"),
+                  Input("drawer-close", "n_clicks"), prevent_initial_call=True)
+    def pick(click, _rows, _close):
+        trig = ctx.triggered_id
+        if trig == "drawer-close":
+            return no_update, False
+        if trig == "map" and click:
+            return click["points"][0]["customdata"], True
+        # rows are re-created on every render: only a real click counts
+        if isinstance(trig, dict) and ctx.triggered and ctx.triggered[0]["value"]:
+            return trig["index"], True
         raise PreventUpdate
+
+    @app.callback(Output("drawer", "className"), Input("drawer-open", "data"))
+    def drawer_class(is_open):
+        return "panel drawer" if is_open else "panel drawer closed"
 
     @app.callback(Output("msg", "children"), Input("refresh", "n_clicks"),
                   prevent_initial_call=True)
     def refresh_now(_n):
-        if trigger is None:
-            return ""
-        trigger.set()
-        return "refresh requested — results appear as each step finishes"
+        store.request_refresh("refresh now")
+        return "requested — the service starts it within a minute"
 
     # -- Add wells tab ---------------------------------------------------------------
     @app.callback(Output("cand-hits", "options"), Output("cand-hits", "value"),
@@ -683,10 +1055,8 @@ def build_app(store: Store, trigger: threading.Event | None = None,
             ids = add_wells(store, [w])
         except (SystemExit, ValueError, RuntimeError) as e:
             return f"not added: {e}"
-        if trigger is not None:
-            trigger.set()
-            return f"added {ids[0]} — fetching its record now; it appears under Monitoring"
-        return f"added {ids[0]} — fetched at the next refresh of the service"
+        store.request_refresh(f"added {ids[0]}")
+        return f"added {ids[0]} — the service fetches its record now"
 
     # not on the tick: the map carries ~1400 wells (~180 kB); it changes when
     # a well is added here (or on reload, when added elsewhere)
@@ -699,26 +1069,32 @@ def build_app(store: Store, trigger: threading.Event | None = None,
                 not w or w in monitored)
 
     # -- Monitoring tab --------------------------------------------------------------
-    @app.callback(Output("map", "figure"), Output("detail", "figure"), Output("status", "children"),
-                  Output("table", "data"), Output("table", "style_data_conditional"),
-                  Output("info", "children"), Output("well", "options"),
-                  Input("well", "value"), Input("range", "value"), Input("unit", "value"),
+    @app.callback(Output("map", "figure"), Output("well-list", "children"),
+                  Output("tiles", "children"), Output("well-head", "children"),
+                  Output("well-warnings", "children"), Output("status", "children"),
+                  Output("detail", "figure"), Output("detail-note", "children"),
+                  Output("dist", "figure"), Output("dist-note", "children"),
+                  Output("meta", "children"), Output("stale", "children"),
+                  Output("log", "children"),
+                  Input("well", "data"), Input("range", "value"), Input("unit", "value"),
                   Input("indicator", "value"), Input("tick", "n_intervals"),
                   Input("msg", "children"), Input("cand-msg", "children"))
     def render(w, rng, unit, mode, _tick, _msg, _added):
-        snap = Snapshot(store, acfg)
-        options = [{"label": f"{w} · {snap.label(w)}", "value": w} for w in snap.wells.index]
+        snap = Snapshot(store, cfg)
+        common = (meta_line(snap), stale_banner(snap), log_table(snap))
+        empty = go.Figure(layout=dict(template=TEMPLATE, height=200))
         if snap.status.empty:
-            empty = go.Figure()
-            return (empty, empty, "no data yet — waiting for the first refresh", [], [],
-                    info_line(snap), options)
-        if w not in snap.wells.index:
+            return (empty, html.Div("No data yet — waiting for the first refresh.",
+                                    className="small"),
+                    [], None, [], [], empty, "", empty, "", *common)
+        if w not in snap.status.index:
             w = snap.status.index[0]
-        # a just-added well has no data until its first fetch
-        detail = well_figure(snap, w, rng, unit) if w in snap.status.index else go.Figure()
-        return (map_figure(snap, w, mode), detail,
-                status_block(snap, w, unit, mode), table_rows(snap, unit, mode), table_style(w),
-                info_line(snap), options)
+        s = snap.status.loc[w]
+        return (map_figure(snap, w, mode), well_list(snap, w, unit, mode), tiles(snap, cfg),
+                well_head(snap, w), well_warnings(snap, w),
+                [surface_card(snap, w, s), usual_card(snap, w, s, unit)],
+                well_figure(snap, w, rng, unit), well_figure_note(snap, w),
+                distribution_figure(snap, w, unit), distribution_note(snap, w), *common)
 
     return app
 
@@ -727,8 +1103,10 @@ def main(argv=None) -> None:
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
-    p.add_argument("--no-updater", action="store_true",
-                   help="only read the store; run `python -m civica_forecasting.service` elsewhere")
+    p.add_argument("--with-service", action="store_true",
+                   help="also run the refresh loop in this process (quick local use; "
+                        "otherwise run `python -m civica_forecasting.service` separately)")
+    p.add_argument("--no-updater", action="store_true", help=argparse.SUPPRESS)  # the default now
     p.add_argument("--host", default="0.0.0.0")
     p.add_argument("--port", type=int, default=8050)
     a = p.parse_args(argv)
@@ -738,12 +1116,9 @@ def main(argv=None) -> None:
     new = [w for w in cfg["wells"] if w not in known]
     if new:
         add_wells(store, new)
-    trigger = None
-    if not a.no_updater:
-        trigger = threading.Event()
-        threading.Thread(target=run_forever, args=(cfg, None, trigger), daemon=True,
-                         name="refresh").start()
-    build_app(store, trigger, cfg).run(host=a.host, port=a.port, debug=False)
+    if a.with_service:
+        threading.Thread(target=run_forever, args=(cfg,), daemon=True, name="refresh").start()
+    build_app(store, cfg).run(host=a.host, port=a.port, debug=False)
 
 
 if __name__ == "__main__":

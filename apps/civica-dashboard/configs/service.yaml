@@ -2,7 +2,7 @@
 #
 #   python -m civica_forecasting.service --once            # one refresh
 #   python -m civica_forecasting.service                   # refresh every refresh_hours
-#   python -m civica_forecasting.dashboard                 # dashboard, with the loop inside
+#   python -m civica_forecasting.dashboard                 # dashboard (reads the store; run the service too)
 db: dataset/denmark_data/civica_forecasting.sqlite
 
 # Wells added to the store on start (more can be added from the dashboard).
@@ -16,10 +16,19 @@ models:
     run_dir: logs/civica_forecasting/combined_w12p8/forecast_precip/combined/lightning_logs/version_0
 
 refresh_hours: 6          # ENS 00z is complete ~08 UTC, WatsonC and ERA5 update daily
+stale_after_hours: null   # a step without success for this long is stale (dashboard
+                          # banner, `python -m civica_forecasting.health`); null: 2 x refresh_hours
 gwl_overlap_days: 30      # re-fetch this much before the last stored day (late revisions)
 rain_history_days: 730    # observed rain kept in the store per cell
 gap_fill_days: 10         # see civica_forecasting/gapfill.py
 write_model_input_files: false   # true: also write dynamic_forecast/DK_<id>.csv (inspection only)
+
+# Expected long-run distributions from gwl-dist (`python -m civica report`),
+# shown for the wells they cover (civica_forecasting/longrun.py). null: the
+# default logs/civica_dist/odense_{estimates,curves}.parquet.
+longrun:
+  estimates: null
+  curves: null
 
 # High-water alerts (civica_forecasting/alerts.py): classes by the depth of the
 # water below ground, checked every check_hours (fetching only the GWL).

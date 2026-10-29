@@ -18,6 +18,11 @@ the dashboard reads. WAL mode lets both run at the same time.
                    mailed (``alerts.py``)
     alert_log      one row per alert event (mailed or, without a mail
                    server, only logged)
+    longrun        gwl-dist long-run estimates per well, one row per estimate
+                   (``written``: when gwl-dist wrote it); every import is kept,
+                   the dashboard shows the newest (``longrun.py``)
+    refresh_request  "refresh now" / a well added in the dashboard, for the
+                   service to pick up (``service.run_forever``)
 """
 
 from __future__ import annotations
@@ -65,6 +70,11 @@ CREATE TABLE IF NOT EXISTS alert_log (
     time TEXT NOT NULL, ts_id TEXT NOT NULL, event TEXT NOT NULL, severity INTEGER,
     depth REAL, date TEXT, sent INTEGER NOT NULL, message TEXT);
 CREATE INDEX IF NOT EXISTS forecast_latest ON forecast (model, ts_id, ens_run);
+CREATE TABLE IF NOT EXISTS longrun (
+    ts_id TEXT NOT NULL, written TEXT NOT NULL, model TEXT NOT NULL, variant TEXT,
+    stub_start TEXT, stub_end TEXT, terrain REAL, quantiles TEXT NOT NULL, curve TEXT,
+    imported TEXT, PRIMARY KEY (ts_id, written, model));
+CREATE TABLE IF NOT EXISTS refresh_request (time TEXT NOT NULL, reason TEXT);
 """
 
 
@@ -106,11 +116,11 @@ class Store:
             [(w, float(r.lon), float(r.lat), float(r.cell_lat), float(r.cell_lon), now)
              for w, r in wells.iterrows()])
 
-    def set_terrain(self, terrain: dict[str, float]) -> None:
+    def set_terrain(self, terrain: dict[str, float | None]) -> None:
         """Terrain level (m DVR90, WatsonC's survey) per well, for depth
-        below ground = terrain - GWL."""
+        below ground = terrain - GWL; None stores "no survey"."""
         self._write("UPDATE wells SET terrain = ? WHERE ts_id = ?",
-                    [(float(v), w) for w, v in terrain.items()])
+                    [(None if v is None else float(v), w) for w, v in terrain.items()])
 
     def set_active(self, ts_id: str, active: bool) -> None:
         self._write("UPDATE wells SET active = ? WHERE ts_id = ?", [(int(active), ts_id)])
@@ -247,6 +257,58 @@ class Store:
     def recent_log(self, n: int = 20) -> pd.DataFrame:
         return self._read("SELECT * FROM log ORDER BY time DESC LIMIT ?", (n,))
 
+    def step_status(self) -> pd.DataFrame:
+        """Per logged step: the last success, the last failure and its
+        message (index step; times as tz-aware UTC timestamps, NaT if none)."""
+        df = self._read(
+            "SELECT s.step, s.last_ok, s.last_fail, l.message AS fail_message FROM ("
+            "  SELECT step, MAX(CASE WHEN ok = 1 THEN time END) AS last_ok,"
+            "         MAX(CASE WHEN ok = 0 THEN time END) AS last_fail"
+            "  FROM log GROUP BY step) s "
+            "LEFT JOIN log l ON l.step = s.step AND l.time = s.last_fail AND l.ok = 0")
+        df = df.drop_duplicates("step").set_index("step")
+        for c in ("last_ok", "last_fail"):
+            df[c] = pd.to_datetime(df[c], utc=True)
+        return df
+
+    def newest_forecast_run(self) -> pd.Timestamp | None:
+        r = self._read("SELECT MAX(ens_run) AS r FROM forecast").r.iloc[0]
+        return pd.Timestamp(r) if r else None
+
+    # -- refresh requests (dashboard -> service) ------------------------------
+    def request_refresh(self, reason: str = "") -> None:
+        self._write("INSERT INTO refresh_request (time, reason) VALUES (?, ?)",
+                    [(pd.Timestamp.now("UTC").isoformat(timespec="seconds"), reason)])
+
+    def take_refresh_requests(self) -> list[str]:
+        """The pending requests' reasons, removing them ([] if none)."""
+        with closing(self._connect()) as c, c:
+            rows = c.execute("DELETE FROM refresh_request RETURNING reason").fetchall()
+        return [r[0] or "" for r in rows]
+
+    # -- gwl-dist long-run estimates -----------------------------------------
+    def put_longrun(self, rows: list[dict]) -> int:
+        """*rows*: ts_id, written, model, variant, stub_start, stub_end,
+        terrain, quantiles, curve (JSON text). An estimate already stored
+        (same well, written, model) is left as it is; returns the number new."""
+        now = pd.Timestamp.now("UTC").isoformat(timespec="seconds")
+        with closing(self._connect()) as c, c:
+            before = c.total_changes
+            c.executemany(
+                "INSERT OR IGNORE INTO longrun (ts_id, written, model, variant, stub_start, "
+                "stub_end, terrain, quantiles, curve, imported) VALUES (:ts_id, :written, "
+                ":model, :variant, :stub_start, :stub_end, :terrain, :quantiles, :curve, "
+                f"'{now}')", rows)
+            return c.total_changes - before
+
+    def longrun(self, latest_only: bool = True) -> pd.DataFrame:
+        """Stored estimates; by default only the newest per well."""
+        q = "SELECT * FROM longrun"
+        if latest_only:
+            q += (" WHERE (ts_id, written) IN "
+                  "(SELECT ts_id, MAX(written) FROM longrun GROUP BY ts_id)")
+        return self._read(q + " ORDER BY ts_id, written")
+
     # -- alerts --------------------------------------------------------------
     def alert_state(self) -> pd.DataFrame:
         return self._read("SELECT * FROM alert_state").set_index("ts_id")
@@ -256,6 +318,9 @@ class Store:
         self._write(
             "INSERT OR REPLACE INTO alert_state (ts_id, severity, depth, date, stale, notified) "
             "VALUES (:ts_id, :severity, :depth, :date, :stale, :notified)", rows)
+
+    def drop_alert_state(self, ids) -> None:
+        self._write("DELETE FROM alert_state WHERE ts_id = ?", [(w,) for w in ids])
 
     def log_alerts(self, rows: list[dict], sent: bool, message: str = "") -> None:
         """*rows*: ts_id, event, severity, depth, date."""

@@ -10,8 +10,10 @@ run everything from the project root, since the configs use paths relative to it
 
 | file | role |
 |---|---|
-| `dashboard.py` | the Dash app; runs the refresh loop in a background thread |
+| `dashboard.py` | the Dash app; reads the store, asks the service for refreshes through it |
 | `alerts.py` | distance-to-surface classes; the alert check and mail |
+| `health.py` | what is stale: refresh steps, alert check, forecast age (banner; exit code for a healthcheck) |
+| `longrun.py` | imports the gwl-dist long-run estimates into the store |
 | `catalog.py` | every well that can be added, with its DGU number, site and record span |
 | `service.py` | the refresh loop: GWL, ERA5, model input, rain, ENS, forecasts → store |
 | `store.py` | the SQLite store everything is kept in |
@@ -25,8 +27,11 @@ run everything from the project root, since the configs use paths relative to it
 
 ## Operation
 
+From the project root, each in its own terminal:
+
 ```bash
-python -m civica_forecasting.dashboard                       # -> http://localhost:8050
+uv run civica-service          # refresh loop: data, weather, forecasts, alerts
+uv run civica-dashboard        # the page -> http://localhost:8050
 ```
 
 **GWL data.** WatsonC is asked once per refresh (on start, every
@@ -52,13 +57,21 @@ most with the rain of the day AFTER, r = 0.21; with UTC-day means with the
 rain of the same day, r = 0.22). Inside weekly means this barely matters, so
 the training data was left as it is.
 
-The dashboard is all that has to run. The dashboard refreshes the store on start and
-then every `refresh_hours` (config) in a background thread, and re-reads the
-store every minute, so new measurements, weather and forecasts appear without
-restarting anything. Wells are added from the page's "Add wells" tab (the
-refresh fetches their whole record and forecasts them; see below); "refresh
-now" forces a refresh. To run the loop separately (e.g. as a systemd service), start
-`python -m civica_forecasting.service` and the dashboard with `--no-updater`.
+Two processes, both reading and writing only the store:
+
+* **the service** (`civica-service`) runs the refresh loop: a refresh on
+  start, then every `refresh_hours` (config), plus the alert checks. It is
+  what fetches the data and runs the models, whether or not anyone has the
+  page open.
+* **the dashboard** (`civica-dashboard`) re-reads the store every minute, so
+  new measurements, weather and forecasts appear without restarting
+  anything. Wells are added from its "Add wells" tab (see below); that and
+  "refresh now" put a request into the store (`refresh_request`), which the
+  service picks up within 20 s (after the refresh running, if any).
+
+`civica-dashboard --with-service` runs both in one process, for quick local
+use. `civica-health` (`python -m civica_forecasting.health`) exits 1 when the
+service has fallen behind -- see **Staleness** below.
 
 Each refresh (`service.py`), every step logged in the store and failing on its
 own: new GWL from WatsonC (incremental, last 30 days re-fetched for
@@ -88,7 +101,7 @@ check ~4 s, DMI ~5 s).
 
 The store is `dataset/denmark_data/civica_forecasting.sqlite` (tables
 `wells`, `gwl`, `gwl_hourly`, `rain`, `rain_forecast`, `forecast`, `log`,
-`alert_state`, `alert_log`; see `store.py`).
+`alert_state`, `alert_log`, `longrun`, `refresh_request`; see `store.py`).
 Models listed in the config whose run directory does not exist yet are
 skipped with a log entry -- point it at the `forecast_precip` run and the
 forecasts appear once training has finished.
@@ -244,13 +257,21 @@ Two things to know:
 
 ### 4. Dashboard contents
 
-The wells on a map, coloured by status; per well the level with the usual
-range for the time of year and the latest model forecast (weather ensemble
-10–90 %, and wider including the model's own quantiles), and rain at its ERA5
-cell -- observed (ERA5), estimated (IFS + DMI) up to yesterday, and the latest
-ENS forecast (median, 10–90 %). A table lists every well's status now and in
-2 weeks; clicking a row, or a marker, selects that well on the map, in the
-status and in the plot.
+**Layout.** The map of the monitored wells fills the window, coloured by
+status. A panel on the left floats over it: four summary tiles (wells per
+class, the well closest to the surface, the newest measurement, the forecast
+run), the well list (status now and in 2 weeks, latest value; ordered by
+urgency) and, folded, the refresh log. Clicking a marker or a list row opens
+that well's details in a panel from the right -- two status cards, the plot,
+the distribution graph -- and ✕ closes it again. "Add wells" in the top bar
+switches to the candidate map. Below ~1100 px wide the panels stack under the
+map instead.
+
+Per well the plot shows the level with the usual range for the time of year
+and the latest model forecast (weather ensemble 10–90 %, and wider including
+the model's own quantiles), and rain at its ERA5 cell -- observed (ERA5),
+estimated (IFS + DMI) up to yesterday, and the latest ENS forecast (median,
+10–90 %). Clicking a band's legend entry hides the whole band.
 
 The plot shows the **last month** (default), the last year or the whole
 record. The month view draws the API's **hourly bins** where the well has
@@ -278,6 +299,48 @@ goes up); percentiles and classes are the same either way.
 
 "In 2 weeks" classifies the forecast median of week 2 the same way, at its
 target date.
+
+**Expected long run (gwl-dist).** For the wells `packages/gwl-dist` has
+estimated (`python -m civica report` → `logs/civica_dist/odense_estimates.parquet`
+and `odense_curves.parquet`; paths in the config under `longrun`), the
+dashboard shows the current level's percentile in the estimated long-run
+distribution and its median and 5–95 % (status card "compared with the
+usual"), how often the water is expected closer to the surface than each
+alert threshold (card "distance to surface"), and the distribution itself
+against the observed one (distribution graph, below). For "compared
+with the usual" the long-run percentile is used when the well has no
+time-of-year percentile yet, ahead of the record's own overall percentile:
+a record under a few years misses the interannual variation, so its own
+spread is too narrow and its median too high (gwl-dist README).
+
+The estimates are imported into the store (table `longrun`, `longrun.py`):
+each refresh imports the two files when gwl-dist has written new ones,
+`python -m civica_forecasting.longrun` does it at once (`--list` shows what is
+stored). Every import is kept, keyed by when gwl-dist wrote the file, so a new
+`report` does not overwrite the estimate earlier months were judged against;
+the dashboard shows the newest per well, with the model and the record it was
+made from. Nothing here imports gwl-dist itself.
+
+**Expected against observed distribution** (the graph below the plot, every
+well). Left: one box per month end (the last 12) for the well's record up to
+then -- box 25–75 %, whiskers 5–95 %, line the median -- and, where gwl-dist
+has an estimate, an "expected" box beside them, with the month the
+estimate's record ended in marked. Right: both as the share of the time
+the water stands higher than a level (in depth: the share of the time it is
+closer to the surface), with the alert thresholds. The observed side uses
+the record up to the last completed month, so it changes once a month; it is
+computed from the stored daily means on every render, nothing extra is stored.
+
+**Staleness.** The page looks the same with week-old data, so a red banner
+lists what is not current (`health.py`, from the store's `log` table): each
+refresh step without a success for `stale_after_hours` (default 2 ×
+`refresh_hours`; all of them at once collapse to one "refresh" line -- the
+loop is not running), the alert check after 2 × `check_hours`, and the newest
+forecast when its ENS run is over 2 days old (the steps succeed when the ECMWF
+bucket lags). Per well, "as of" is marked ⚠ (table, map, status) when it has
+sent nothing for `alerts.stale_days`, and the status says when its forecast is
+behind the other wells'. `python -m civica_forecasting.health` prints the same
+and exits 1 when anything is stale (for a container healthcheck).
 
 **Alerts** (`alerts.py`, config section `alerts`). Every `check_hours` (2)
 a thread next to the refresh loop fetches only the new GWL and classes every

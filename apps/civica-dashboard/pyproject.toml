@@ -21,6 +21,8 @@ dependencies = [
 
 [project.scripts]
 civica-dashboard = "civica_forecasting.dashboard:main"
+civica-service = "civica_forecasting.service:main"
+civica-health = "civica_forecasting.health:main"
 
 [tool.uv.sources]
 gwl-data = { workspace = true }

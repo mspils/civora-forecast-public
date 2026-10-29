@@ -222,6 +222,12 @@ def check(cfg: dict, store: Store | None = None, fetch: bool = True, say=print) 
                 store.log("alerts", False, f"GWL fetch failed, checking stored data: {e}")
         now = pd.Timestamp.now("UTC").tz_localize(None)
         now_ = readings(store, acfg)
+        # wells no longer classified (terrain level found to be a placeholder,
+        # well deactivated): forget their state, so it cannot set off a
+        # "down" / "all clear" if they come back
+        gone = sorted(set(store.alert_state().index) - set(now_.index))
+        if gone:
+            store.drop_alert_state(gone)
         if now_.empty:
             return "no wells to check"
         events, state = evaluate(now_, store.alert_state(), acfg, now)

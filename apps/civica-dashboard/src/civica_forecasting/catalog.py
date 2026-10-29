@@ -36,6 +36,15 @@ ARCHIVE = DK_ROOT / "dynamic_groundwater"
 TRAINING = DK_ROOT / "dynamic"
 
 
+def surveyed_terrain(values: pd.Series) -> pd.Series:
+    """WatsonC's ``terrainlevel`` with its placeholder removed: exactly 0.0
+    marks a site without a survey (29 of 2035 locations, 13 of them
+    groundwater series, e.g. DK_3055 inland at Tørvegyden with its water
+    ~12.6 m above that "terrain"), so it becomes NaN. Real values near or
+    below sea level are kept (lowest -5.2 m)."""
+    return values.where(values != 0.0)
+
+
 def _intake(prefix) -> int | None:
     """Screen number from WatsonC's prefix: '1', 'indtag1', 'Indtag 1',
     'filter 1', 'F1'. Others ('logger 374', 'P1 (284)', 'Pumpe') are not
@@ -88,7 +97,7 @@ def well_catalog() -> pd.DataFrame:
         "intake": [_intake(p) for p in gw.prefix],
         "name": gw.loc_name.fillna("").astype(str).to_numpy(),
         "description": gw.description.fillna("").astype(str).to_numpy(),
-        "terrain": gw.terrainlevel.to_numpy(),
+        "terrain": surveyed_terrain(gw.terrainlevel).to_numpy(),
     }, index=pd.Index(ids.to_numpy(dtype=object), name="ts_id"))
     spans = {w: _span(ARCHIVE / f"{w}.csv") for w in cat.index}
     cat["archive_start"] = [spans[w][0] for w in cat.index]
