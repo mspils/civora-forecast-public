@@ -27,6 +27,8 @@ run everything from the project root, since the configs use paths relative to it
 
 ## Operation
 
+On a server: Docker, step by step, in [deploy/README.md](deploy/README.md).
+
 From the project root, each in its own terminal:
 
 ```bash
@@ -74,37 +76,49 @@ use. `civica-health` (`python -m civica_forecasting.health`) exits 1 when the
 service has fallen behind -- see **Staleness** below.
 
 Each refresh (`service.py`), every step logged in the store and failing on its
-own: new GWL from WatsonC (incremental, last 30 days re-fetched for
-revisions) → ERA5 top-up from ARCO and the Zarr sync → the model input per
-well (stored GWL + Zarr weather + gap fill), kept **in memory** and handed to
-the forecast loader as frames -- no CSV files in between, so the store and the
-Zarr are the only sources (`write_model_input_files: true` also writes them to
-`dynamic_forecast/` for inspection; same forecasts either way, checked to
-1e-6 m) → rain per cell (ERA5 + estimate) → the newest ENS run: rain per cell
-and a forecast per configured model and well. Forecasts are kept per member
-for every run, so past forecasts can later be checked against what happened.
-A refresh with nothing new takes ~15 s.
+own: WatsonC's location list (weekly) → new GWL from WatsonC (incremental,
+last 30 days re-fetched for revisions) → ERA5 top-up from ARCO into the store
+→ the model input per well (stored GWL + stored ERA5 + gap fill), kept **in
+memory** and handed to the forecast loader as frames -- no files in between
+(`write_model_input_files: true` also writes them to `dynamic_forecast/` for
+inspection) → rain per cell (ERA5 + estimate) → the newest ENS run: rain per
+cell and a forecast per configured model and well → the candidate wells'
+record spans (weekly). Forecasts are kept per member for every run, so past
+forecasts can later be checked against what happened. A refresh with nothing
+new takes ~15 s.
 
-**Weather store.** The service reads ERA5 from `dataset/denmark_data/era5_dk.zarr`
-(`gwl_data/era5_zarr.py`), a derived copy of the netcdf files in
-`era5_dk/` (CDS) and `era5_dk_monthly/` (ARCO), which stay the source for the
-training pipeline. Built on first use (~10 s, 127 MB), then synced each
-refresh (~1 s: the last 100 days rewritten for ERA5T → final, new days
-appended). It holds exactly what `load_era5` returns (checked: all 17
-variables identical), and `open_era5()` returns the same dict, so other
-readers (`husum_harmonize`, `civica/climate.py`) can switch with one line.
-Opening it takes 0.03 s against 2.5 s for the ~380 netcdf files, and one
-cell's full history 0.1 s against 4 s. A routine refresh went from ~20–24 s to
-~13–15 s (together with sharing one DMI download per cell between the gap
-fill and the rain step); most of what remains is network (ARCO freshness
-check ~4 s, DMI ~5 s).
+**Everything the service reads is in the store or in the model**, so it runs
+without the repository's data:
 
-The store is `dataset/denmark_data/civica_forecasting.sqlite` (tables
+* **ERA5** per grid cell (table `era5`: the 15 daily variables the model input
+  uses), for every cell with a candidate well (113). `python -m
+  civica_forecasting.seed` fills it once from this repository's ERA5 files
+  (~40 s, ~150 MB); each refresh then fetches the recent ARCO months into
+  `cache/` (``era5_arco``) and rewrites the last 100 days of every cell
+  (ERA5T → final). Forecasts from the stored ERA5 match those from the Zarr
+  copy to 1e-6 m (checked on all 4000 values of a run).
+* **WatsonC's location list** (table `location`: types, coordinates, terrain
+  levels), fetched from its API (`catalog.fetch_locations`) and renewed weekly.
+* **The model** as one bundle file (`bundle.py`): checkpoint, settings, the
+  static tables of the sources it trained on and the scalers of its 427
+  trained wells. These are what forecasting otherwise reads from the training
+  data; forecasts from the bundle are identical to those from the run folder.
+  A model in the config (`models: - model:`) is a bundle or a run folder.
+* Downloads that can be repeated -- ERA5 month files, DMI / IFS / ENS
+  extracts for the gap fill and the ENS rain -- go to `cache/` under
+  `GEMS_DATA_ROOT`.
+
+`python -m civica_forecasting.package <folder>` puts the three files a server
+needs into one folder (store snapshot, seeded; model bundle; config) -- see
+[deploy/README.md](deploy/README.md).
+
+The store is `dataset/denmark_data/civica_forecasting.sqlite` locally (tables
 `wells`, `gwl`, `gwl_hourly`, `rain`, `rain_forecast`, `forecast`, `log`,
-`alert_state`, `alert_log`, `longrun`, `refresh_request`; see `store.py`).
-Models listed in the config whose run directory does not exist yet are
-skipped with a log entry -- point it at the `forecast_precip` run and the
-forecasts appear once training has finished.
+`alert_state`, `alert_log`, `longrun`, `refresh_request`, `well_span`,
+`location`, `era5`, `meta`; see `store.py`).
+Models listed in the config that do not exist yet are skipped with a log
+entry -- point it at the `forecast_precip` run and the forecasts appear once
+training has finished.
 
 ---
 

@@ -148,7 +148,8 @@ def _seas5_daily(days: pd.DatetimeIndex, lat: float, lon: float,
 
 
 def ens_forecast(fc, run: pd.Timestamp | str | None = None,
-                 seas5_dir: Path = SEAS5_DIR) -> pd.DataFrame:
+                 seas5_dir: Path = SEAS5_DIR, cells: dict | None = None,
+                 precip: dict | None = None) -> pd.DataFrame:
     """Per-member forecasts from the latest window of every well in *fc*.
 
     *fc* is a ``Forecaster`` built with ``ensemble=False`` (the default) on a
@@ -157,6 +158,10 @@ def ens_forecast(fc, run: pd.Timestamp | str | None = None,
     ``target_date``, ``ens_days`` (days of the week taken from ENS),
     ``beyond`` (source after day 15: seas5 / climatology) and, for pinball
     models, ``model_q*``.
+
+    *cells* ({ts_id: (lat, lon)} of its ERA5 cell) and *precip* ({cell: daily
+    ERA5 precipitation, m}) come from the service's store; without them both
+    are read from the ERA5 files.
     """
     from gwl_forecast.module import level_index
     from gwl_data.era5_arco import MONTHLY_DIR
@@ -177,15 +182,20 @@ def ens_forecast(fc, run: pd.Timestamp | str | None = None,
         raise ValueError("build the Forecaster with ensemble=False and open_horizon=True")
     run = latest_run() if run is None else pd.Timestamp(run).normalize()
 
-    # the Zarr copy when the service keeps one, else the netcdf files
-    era5 = (open_era5() if ZARR_PATH.exists()
-            else load_era5(ERA5_DIR, MONTHLY_DIR))["total_precipitation_sum"]
-    ll = ds._lon_lat
-    cell_of = {}
-    for w in ds.mw_list:
-        c = era5.sel(latitude=float(ll.at[w, "lat"]), longitude=float(ll.at[w, "lon"]),
-                     method="nearest")
-        cell_of[w] = (float(c.latitude), float(c.longitude))
+    if precip is not None:
+        cell_of = {w: cells[w] for w in ds.mw_list}
+        history = lambda lat, lon: precip[(lat, lon)].dropna()
+    else:
+        # the Zarr copy when there is one, else the netcdf files
+        era5 = (open_era5() if ZARR_PATH.exists()
+                else load_era5(ERA5_DIR, MONTHLY_DIR))["total_precipitation_sum"]
+        ll = ds._lon_lat
+        cell_of = {}
+        for w in ds.mw_list:
+            c = era5.sel(latitude=float(ll.at[w, "lat"]), longitude=float(ll.at[w, "lon"]),
+                         method="nearest")
+            cell_of[w] = (float(c.latitude), float(c.longitude))
+        history = lambda lat, lon: sample_at_point(era5, lon, lat, "tp")["tp"].dropna()
     members = daily_members(run, sorted(set(cell_of.values())))
 
     L, P = ds.label_len, ds.pred_len
@@ -208,7 +218,7 @@ def ens_forecast(fc, run: pd.Timestamp | str | None = None,
         n_mem = ens.shape[1]
         daily = np.empty((len(days), n_mem))
         # 1. days already past at the run: one best estimate for all members
-        hist = sample_at_point(era5, lon, lat, "tp")["tp"].dropna()
+        hist = history(lat, lon)
         past = days[days < run]
         if len(past):
             daily[:len(past)] = precip_estimate(hist, lat, lon, past)[0][:, None]

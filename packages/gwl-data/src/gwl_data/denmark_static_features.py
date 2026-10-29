@@ -217,6 +217,22 @@ class WatsonCAPI:
         df.index.name = None
         return df
 
+    def get_gwl_months(self, ts_id: int) -> list[str]:
+        """'YYYY-MM' of every month with data. The API's monthly aggregate is
+        ~5 kB per series (0.15 s), so a record's span and coverage come without
+        downloading the record."""
+        r = self.session.get(
+            f"{WATSON_BASE_URL}/data/timeseriesV2/{ts_id}",
+            params={"start": "1900-01-01", "stop": "2100-01-01", "agg": "month",
+                    "aggfunc": "avg"},
+            timeout=60,
+        )
+        r.raise_for_status()
+        data = r.json()
+        # stamps are local midnight of the month's first day: '2014-01-01T00:00:00+01:00'
+        return sorted({x[:7] for x, y in zip(data.get("x") or [], data.get("y") or [],
+                                             strict=False) if y is not None})
+
     def get_gwl_hourly(self, ts_id: int, start: str = "1990-01-01",
                        stop: str = "2026-12-31") -> pd.Series:
         """The API's hourly bins (``agg=hour``, mean of the readings in each

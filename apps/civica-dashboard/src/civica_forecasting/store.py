@@ -18,11 +18,20 @@ the dashboard reads. WAL mode lets both run at the same time.
                    mailed (``alerts.py``)
     alert_log      one row per alert event (mailed or, without a mail
                    server, only logged)
+    location       WatsonC's location table (one row per water-level series:
+                   coordinates, terrain level, type -- as ``watsonc_locations.csv``),
+                   fetched from its API (``sources.fetch_locations``)
+    era5           daily ERA5 per grid cell (``ERA5_COLS``) for every cell with a
+                   candidate well; seeded once, topped up from ARCO each refresh
+    meta           small key / value facts (e.g. when the locations were fetched)
     longrun        gwl-dist long-run estimates per well, one row per estimate
                    (``written``: when gwl-dist wrote it); every import is kept,
                    the dashboard shows the newest (``longrun.py``)
     refresh_request  "refresh now" / a well added in the dashboard, for the
                    service to pick up (``service.run_forever``)
+    well_span      per candidate well (``catalog.py``) the first / last month
+                   with data at WatsonC and how many months have any; for the
+                   "Add wells" view, refreshed every ``spans_days``
 """
 
 from __future__ import annotations
@@ -36,6 +45,17 @@ import pandas as pd
 from gwl_data import paths
 
 DEFAULT_DB = paths.DK_ROOT / "civica_forecasting.sqlite"
+
+#: The daily ERA5 variables per grid cell, as ``extract_era5_to_stations.era5_frame``
+#: returns them (dew point already turned into relative humidity): what the
+#: model input, the gap fill and the rain plot read.
+ERA5_COLS = (
+    "2m_temperature_max", "2m_temperature_mean", "2m_temperature_min", "evaporation_sum",
+    "potential_evaporation_sum", "runoff_sum", "snow_depth_mean", "snowfall_sum",
+    "snowmelt_sum", "soil_temperature_level_1_mean", "sub_surface_runoff_sum",
+    "surface_runoff_sum", "total_precipitation_sum", "volumetric_soil_water_layer_1_mean",
+    "relative_humidity_mean",
+)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS wells (
@@ -75,7 +95,14 @@ CREATE TABLE IF NOT EXISTS longrun (
     stub_start TEXT, stub_end TEXT, terrain REAL, quantiles TEXT NOT NULL, curve TEXT,
     imported TEXT, PRIMARY KEY (ts_id, written, model));
 CREATE TABLE IF NOT EXISTS refresh_request (time TEXT NOT NULL, reason TEXT);
-"""
+CREATE TABLE IF NOT EXISTS well_span (
+    ts_id TEXT PRIMARY KEY, first TEXT, last TEXT, months INTEGER, checked TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS era5 (
+    cell_lat REAL NOT NULL, cell_lon REAL NOT NULL, date TEXT NOT NULL,
+    {era5_cols},
+    PRIMARY KEY (cell_lat, cell_lon, date));
+""".format(era5_cols=",\n    ".join(f'"{c}" REAL' for c in ERA5_COLS))
 
 
 def _day(ts) -> str:
@@ -274,6 +301,76 @@ class Store:
     def newest_forecast_run(self) -> pd.Timestamp | None:
         r = self._read("SELECT MAX(ens_run) AS r FROM forecast").r.iloc[0]
         return pd.Timestamp(r) if r else None
+
+    # -- meta --------------------------------------------------------------
+    def set_meta(self, key: str, value: str) -> None:
+        self._write("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", [(key, value)])
+
+    def meta(self, key: str) -> str | None:
+        r = self._read("SELECT value FROM meta WHERE key = ?", (key,))
+        return r.value.iloc[0] if len(r) else None
+
+    # -- WatsonC locations -----------------------------------------------------
+    def put_locations(self, df: pd.DataFrame) -> None:
+        """Replace the location table (``sources.fetch_locations``)."""
+        with closing(self._connect()) as c, c:
+            df.to_sql("location", c, if_exists="replace", index=False)
+        self.set_meta("locations_fetched", pd.Timestamp.now("UTC").isoformat(timespec="seconds"))
+
+    def locations(self) -> pd.DataFrame:
+        """WatsonC's location table; empty until first fetched."""
+        try:
+            return self._read("SELECT * FROM location")
+        except pd.errors.DatabaseError:              # not fetched yet
+            return pd.DataFrame()
+
+    # -- ERA5 per grid cell ----------------------------------------------------
+    def put_era5(self, cell: tuple[float, float], frame: pd.DataFrame) -> int:
+        """Upsert one cell's daily ERA5 (*frame*: index dates, ``ERA5_COLS``)."""
+        f = frame.reindex(columns=list(ERA5_COLS)).astype(float)
+        f = f[f.notna().any(axis=1)]
+        rows = [(cell[0], cell[1], _day(d), *(None if v != v else v for v in r))
+                for d, r in zip(f.index, f.itertuples(index=False, name=None), strict=True)]
+        cols = ", ".join(f'"{c}"' for c in ERA5_COLS)
+        self._write(f"INSERT OR REPLACE INTO era5 (cell_lat, cell_lon, date, {cols}) "
+                    f"VALUES (?, ?, ?, {', '.join('?' * len(ERA5_COLS))})", rows)
+        return len(rows)
+
+    def era5(self, cell: tuple[float, float], start=None) -> pd.DataFrame:
+        """One cell's daily ERA5 as ``era5_frame`` returns it (empty if none)."""
+        q, params = "SELECT * FROM era5 WHERE cell_lat = ? AND cell_lon = ?", [*cell]
+        if start is not None:
+            q += " AND date >= ?"
+            params.append(_day(start))
+        df = self._read(q + " ORDER BY date", params)
+        out = df.drop(columns=["cell_lat", "cell_lon"]).set_index("date")
+        out.index = pd.to_datetime(out.index)
+        out.index.name = "date"
+        return out.astype("float32")
+
+    def era5_cells(self) -> list[tuple[float, float]]:
+        df = self._read("SELECT DISTINCT cell_lat, cell_lon FROM era5")
+        return list(zip(df.cell_lat, df.cell_lon, strict=True))
+
+    def era5_end(self) -> pd.Timestamp | None:
+        """Last day with ERA5 in every cell."""
+        d = self._read("SELECT MIN(d) AS d FROM (SELECT MAX(date) AS d FROM era5 "
+                       "GROUP BY cell_lat, cell_lon)").d.iloc[0]
+        return pd.Timestamp(d) if d else None
+
+    # -- candidate wells' record spans ---------------------------------------
+    def put_spans(self, spans: pd.DataFrame) -> None:
+        """*spans*: index ts_id, columns first, last, months (``catalog.fetch_spans``)."""
+        now = pd.Timestamp.now("UTC").isoformat(timespec="seconds")
+        self._write(
+            "INSERT OR REPLACE INTO well_span (ts_id, first, last, months, checked) "
+            "VALUES (?, ?, ?, ?, ?)",
+            [(w, r["first"], r["last"], int(r["months"]), now) for w, r in spans.iterrows()])
+
+    def well_spans(self) -> pd.DataFrame:
+        df = self._read("SELECT * FROM well_span").set_index("ts_id")
+        df["checked"] = pd.to_datetime(df["checked"], utc=True)
+        return df
 
     # -- refresh requests (dashboard -> service) ------------------------------
     def request_refresh(self, reason: str = "") -> None:

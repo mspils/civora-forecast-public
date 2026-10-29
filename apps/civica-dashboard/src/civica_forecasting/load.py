@@ -166,6 +166,33 @@ class Forecaster:
         return df[keep]
 
 
+def fit_trained_scalers(run_dir, wells) -> dict:
+    """The scalers a run fits for *wells* it trained on -- the scaler pass of
+    ``load_forecaster`` on its own, for ``bundle.export``. Wells the run
+    dropped (shorter than its min_length) are left out."""
+    run_dir = Path(run_dir)
+    args = load_model_settings(run_dir, "cpu")
+    args.timeenc = 0 if getattr(args, "embed", "timeF") != "timeF" else 1   # as from_disk
+    sources = run_sources(args)
+    args.restrict_statics_to_wells = []
+    args.static_scaler = static_scaler_from_args(args)
+    args.dynamic_scalers = None
+    args.holdout_history_days = None
+    args.holdout_wells, args.data_end = [], None
+    try:
+        LocalDataset(args, sources=sources, flag="train", wells=list(wells),
+                     size=(args.seq_len, args.label_len, args.pred_len),
+                     features=args.features, target=args.target, timeenc=args.timeenc,
+                     freq=args.freq, resample=getattr(args, "resample", None),
+                     min_length=getattr(args, "min_length", None))
+    except ValueError as e:
+        if "No wells survived" not in str(e):
+            raise
+        return {}
+    keep = set(wells)
+    return {w: sc for w, sc in (args.dynamic_scalers or {}).items() if w in keep}
+
+
 def load_forecaster(run_dir, wells, *, ensemble: bool = False, data_path=None,
                     data_end=None, open_horizon: bool = True, device=None,
                     forecast_dir=None, frames: dict[str, pd.DataFrame] | None = None
@@ -173,7 +200,10 @@ def load_forecaster(run_dir, wells, *, ensemble: bool = False, data_path=None,
     """Restore ``run_dir``'s model and build a dataset over ``wells`` only.
 
     Args:
-        run_dir: a run folder holding ``hparams.yaml`` and ``checkpoints/``.
+        run_dir: a run folder holding ``hparams.yaml`` and ``checkpoints/``, or
+            its bundle (``bundle.py``, a .zip): then the static tables and the
+            trained wells' scalers come from the bundle instead of the run's
+            training data, and the wells' data must come as *frames*.
         wells: ts_ids (``DK_*``, ``MW_*``, ``HUS_*``); a source the run never
             trained on is added for wells from it, after checking their
             statics and columns are compatible.
@@ -196,14 +226,22 @@ def load_forecaster(run_dir, wells, *, ensemble: bool = False, data_path=None,
             straight from the store and the Zarr weather. Wells the run
             trained on still get their scalers from the run's own files.
     """
+    from civica_forecasting.bundle import is_bundle, open_bundle
+
     device = resolve_device(device)
-    run_dir = Path(run_dir)
+    bundle = open_bundle(run_dir) if is_bundle(run_dir) else None
+    run_dir = bundle.run_dir if bundle is not None else Path(run_dir)
     wells = list(dict.fromkeys(wells))
     model = LightningModule_GEMS.from_disk(run_dir, device=device)
 
     args = load_model_settings(run_dir, device)
     args.timeenc = model.args.timeenc
     trained_sources = run_sources(args)
+    if bundle is not None:                     # the static tables travel in the bundle
+        for s in trained_sources:
+            s["root_path"] = bundle.roots[s["id_prefix"]]
+        if frames is None:
+            raise ValueError("a bundle carries no well data: pass frames=")
 
     # Split the targets into wells the run trained on and new ones, using the
     # run's own data directories.
@@ -218,8 +256,9 @@ def load_forecaster(run_dir, wells, *, ensemble: bool = False, data_path=None,
                 raise ValueError(f"{w}: unknown id prefix (expected {list(_PREFIX_SOURCES)}).")
             foreign.setdefault(prefix, []).append(w)
             new.append(w)
-        elif (_csv(src, w).exists() and w not in held
-              and (run_wells is None or w in run_wells)):
+        elif (w in bundle.scalers if bundle is not None else
+              (_csv(src, w).exists() and w not in held
+               and (run_wells is None or w in run_wells))):
             trained.append(w)
         else:
             new.append(w)
@@ -273,7 +312,9 @@ def load_forecaster(run_dir, wells, *, ensemble: bool = False, data_path=None,
 
     # Scaler passes, sharing args.dynamic_scalers. Train-flag instances only
     # fit scalers for holdout wells and emit no windows for them.
-    if trained:
+    if trained and bundle is not None:          # fitted at export, by the pass below
+        args.dynamic_scalers = {w: bundle.scalers[w] for w in trained}
+    elif trained:
         # The run's own min_length: a well it dropped as too short was never
         # trained on, so it belongs with the new wells.
         args.holdout_wells, args.data_end = [], None

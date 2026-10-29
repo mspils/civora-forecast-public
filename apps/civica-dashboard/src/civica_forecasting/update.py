@@ -123,26 +123,30 @@ def cds_covered_until() -> pd.Timestamp | None:
     return min(ends)
 
 
-def join(gwl: pd.Series, era5: dict, lon: float, lat: float, max_gap: int,
-         gap_fill: int = 0, weather: pd.DataFrame | None = None) -> tuple[pd.DataFrame, dict]:
+def join(gwl: pd.Series, era5: dict | None, lon: float, lat: float, max_gap: int,
+         gap_fill: int = 0, weather: pd.DataFrame | None = None,
+         cell: tuple[float, float] | None = None) -> tuple[pd.DataFrame, dict]:
     """GWL + ERA5 on a daily grid, cut to the last stretch without NaNs.
 
     With *gap_fill* > 0 the weather is first extended to the last completed
     Monday on or before the last GWL day (``gapfill.fill_gap``), provided that
     is at most *gap_fill* days past the end of ERA5, and the record is cut
     there. *weather* is the cell's ``era5_frame`` if the caller already has
-    it (the service caches it per cell). Returns the frame and a report of
+    it, and *cell* its grid point (lat, lon); with both, *era5* is not read
+    (the service passes the store's ERA5). Returns the frame and a report of
     what was filled."""
     if weather is None:
         weather = era5_frame(era5, lon, lat)
     report = {}
     if gap_fill > 0:
-        cell = era5["total_precipitation_sum"].sel(longitude=lon, latitude=lat, method="nearest")
+        if cell is None:
+            c = era5["total_precipitation_sum"].sel(longitude=lon, latitude=lat, method="nearest")
+            cell = (float(c.latitude), float(c.longitude))
         end = last_full_week_end(gwl.index[-1])
         era5_end = weather.dropna().index.max()
         n = (end - era5_end).days
         if 0 < n <= gap_fill:
-            weather, rules = fill_gap(weather, float(cell.latitude), float(cell.longitude), end)
+            weather, rules = fill_gap(weather, cell[0], cell[1], end)
             report = {"era5_until": str(era5_end.date()), "filled_until": str(end.date()),
                       "rules": rules}
         elif n > gap_fill:

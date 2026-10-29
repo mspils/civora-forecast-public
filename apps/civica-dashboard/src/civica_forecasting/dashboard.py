@@ -80,7 +80,7 @@ from civica_forecasting.alerts import (
     classify_depth,
     thresholds_for,
 )
-from civica_forecasting.catalog import find, well_catalog
+from civica_forecasting.catalog import find, well_catalog, with_spans
 from civica_forecasting.service import (
     DEFAULT_CONFIG,
     add_wells,
@@ -209,7 +209,7 @@ class Snapshot:
                 for w, g in self.gwl.items() if not g.empty}
         self.status = pd.DataFrame(rows).T
         self.log = store.recent_log(40)
-        self.catalog = well_catalog()
+        self.catalog = well_catalog(store, cfg)
 
     def stale_days(self, w: str) -> int | None:
         """Days without new data, if more than ``alerts.stale_days``."""
@@ -840,31 +840,33 @@ def log_table(snap: Snapshot) -> html.Table:
 # Add wells: every candidate on a map
 # ---------------------------------------------------------------------------
 CAND_COLOURS = {"monitored": "#1f4e79", "training": "#4d9221", "other": "#6f6f6f",
-                "no archive": "#c9c9c9"}
+                "no data": "#c9c9c9"}
 CAND_NAMES = {"monitored": "monitored", "training": "in the models' training data",
-              "other": "other", "no archive": "not in the bulk download (may have little data)"}
+              "other": "other", "no data": "no data at WatsonC"}
 
 
-def _archive(r) -> str:
-    if not isinstance(r.archive_start, str):
-        return "no archive download"
-    return f"archive {r.archive_start} – {r.archive_end} ({r.archive_years:.1f} y)"
+def _record(r) -> str:
+    """'data 2014-01 – 2026-10 (142 months)' from the stored span."""
+    if pd.isna(r.months):
+        return "record not checked yet"
+    if not r.months:
+        return "no data at WatsonC"
+    return f"data {r.first} – {r.last} ({int(r.months)} months with data)"
 
 
 def candidate_map(cat: pd.DataFrame, monitored: set[str], selected: str | None) -> go.Figure:
-    # "no archive": not in the bulk download, so possibly (nearly) empty
     group = np.select([cat.index.isin(list(monitored)), cat.in_training,
-                       cat.archive_start.notna()],
-                      ["monitored", "training", "other"], "no archive")
+                       cat.months.fillna(1) > 0],          # not checked yet: "other"
+                      ["monitored", "training", "other"], "no data")
     fig = go.Figure()
     if selected in cat.index:
         fig.add_trace(go.Scattermap(
             lat=[cat.at[selected, "lat"]], lon=[cat.at[selected, "lon"]], mode="markers",
             customdata=[selected], hoverinfo="skip",
             marker=dict(size=24, color=INK, opacity=0.85)))
-    for g in ("no archive", "other", "training", "monitored"):   # monitored on top
+    for g in ("no data", "other", "training", "monitored"):   # monitored on top
         sub = cat[group == g]
-        hover = [f"<b>{w}</b> · {r.label}<br>{r.site + '<br>' if r.site else ''}{_archive(r)}"
+        hover = [f"<b>{w}</b> · {r.label}<br>{r.site + '<br>' if r.site else ''}{_record(r)}"
                  + ("<br>monitored" if g == "monitored" else "") for w, r in sub.iterrows()]
         fig.add_trace(go.Scattermap(
             lat=sub.lat, lon=sub.lon, mode="markers", customdata=list(sub.index),
@@ -878,15 +880,15 @@ def candidate_map(cat: pd.DataFrame, monitored: set[str], selected: str | None) 
     return fig
 
 
-def candidate_info(w: str | None, monitored: set[str]) -> html.Div:
+def candidate_info(w: str | None, monitored: set[str], cat: pd.DataFrame) -> html.Div:
     if not w:
         return html.Div("Click a well on the map or search for it.", className="small")
-    r = well_catalog().loc[w]
+    r = cat.loc[w]
     rows = [
         ("well", w), ("GEUS / Jupiter", r.label), ("site", r.site or "–"),
         ("description", r.description or "–"),
         ("terrain", _fmt(r.terrain, " m DVR90")),
-        ("history", _archive(r)),
+        ("record", _record(r)),
         ("training data", "yes — the DK models were trained on this well"
          if r.in_training else "no"),
         ("position", f"{r.lat:.4f} N, {r.lon:.4f} E"),
@@ -1026,12 +1028,12 @@ def build_app(store: Store, cfg: dict | None = None) -> Dash:
                   Output("cand-found", "children"), Input("cand-search", "value"),
                   prevent_initial_call=True)
     def search(query):
-        hits = find(query or "")
+        hits = find(query or "", well_catalog(store, cfg))
         if not query:
             return [], None, ""
         if not hits:
             return [], None, f"no candidate matches “{query}”"
-        cat = well_catalog()
+        cat = well_catalog(store, cfg)
         options = [{"label": " · ".join(filter(None, [w, cat.at[w, "label"], cat.at[w, "site"]])),
                     "value": w} for w in hits]
         return options, hits[0], f"{len(hits)} match(es)"
@@ -1052,7 +1054,7 @@ def build_app(store: Store, cfg: dict | None = None) -> Dash:
         if not w:
             return "pick a well first"
         try:
-            ids = add_wells(store, [w])
+            ids = add_wells(store, [w], cfg)
         except (SystemExit, ValueError, RuntimeError) as e:
             return f"not added: {e}"
         store.request_refresh(f"added {ids[0]}")
@@ -1065,7 +1067,8 @@ def build_app(store: Store, cfg: dict | None = None) -> Dash:
                   Input("cand", "data"), Input("cand-msg", "children"))
     def render_candidates(w, _msg):
         monitored = set(store.wells().index)
-        return (candidate_map(well_catalog(), monitored, w), candidate_info(w, monitored),
+        cat = with_spans(well_catalog(store, cfg), store.well_spans())
+        return (candidate_map(cat, monitored, w), candidate_info(w, monitored, cat),
                 not w or w in monitored)
 
     # -- Monitoring tab --------------------------------------------------------------
@@ -1111,11 +1114,7 @@ def main(argv=None) -> None:
     p.add_argument("--port", type=int, default=8050)
     a = p.parse_args(argv)
     cfg = load_config(a.config)
-    store = Store(cfg["db"])
-    known = set(store.wells(active_only=False).index)
-    new = [w for w in cfg["wells"] if w not in known]
-    if new:
-        add_wells(store, new)
+    store = Store(cfg["db"])                   # the config's wells are added by the service
     if a.with_service:
         threading.Thread(target=run_forever, args=(cfg,), daemon=True, name="refresh").start()
     build_app(store, cfg).run(host=a.host, port=a.port, debug=False)

@@ -2,7 +2,15 @@
 
 A candidate is what ``service.add_wells`` accepts: a WatsonC series on the
 groundwater positive list (``station_filter``: borehole, 'Vandstand', DVR90)
-that also has a row in the static-feature table. For each:
+that also has a row in the model's static-feature table. Built from:
+
+  * WatsonC's location table, fetched from its API (``fetch_locations``, two
+    requests) and kept in the store (table ``location``, refreshed every
+    ``spans_days``);
+  * the model (its bundle or run folder, ``bundle.py``): its static table and
+    the wells it trained on.
+
+For each candidate:
 
   * ``dgu`` / ``intake`` -- the GEUS (Jupiter) identity: DGU borehole number
     ("145.2424") and screen number ("indtag"; spelled 'indtag1', 'Indtag 1',
@@ -13,27 +21,22 @@ that also has a row in the static-feature table. For each:
   * ``name``, ``description`` -- WatsonC's location name / site description;
     ``site`` is the name without the DGU number (often empty).
   * ``terrain`` -- surveyed terrain level (m DVR90).
-  * ``archive_start`` / ``archive_end`` / ``archive_years`` -- span of the
-    bulk download in ``dynamic_groundwater/`` (the service fetches the current
-    record itself; this is a guide to how much history a well has).
-  * ``in_training`` -- has a file in ``dynamic/``, i.e. the DK models trained on it.
+  * ``in_training`` -- the model trained on it.
+
+How much record a candidate has (``first`` / ``last`` month with data,
+``months`` with any) is not in these files: ``fetch_spans`` asks WatsonC's
+monthly aggregate (~0.15 s per well), the service keeps the result in the
+store (table ``well_span``, refreshed every ``spans_days``), and
+``with_spans`` joins it on.
 """
 
 from __future__ import annotations
 
 import re
 from functools import lru_cache
-from pathlib import Path
 
 import pandas as pd
 
-from gwl_data import paths
-
-DK_ROOT = paths.DK_ROOT
-LOCATIONS_CSV = DK_ROOT / "static" / "watsonc_locations.csv"
-STATIC_CSV = DK_ROOT / "static" / "static_features_dk.csv"
-ARCHIVE = DK_ROOT / "dynamic_groundwater"
-TRAINING = DK_ROOT / "dynamic"
 
 
 def surveyed_terrain(values: pd.Series) -> pd.Series:
@@ -62,33 +65,54 @@ def label(dgu, intake) -> str:
     return f"DGU {dgu}" + (f" (screen {int(intake)})" if pd.notna(intake) else "")
 
 
-def _span(path: Path) -> tuple[str | None, str | None]:
-    """First and last date of a per-well CSV, reading only its first and
-    last line."""
-    try:
-        with path.open("rb") as f:
-            f.readline()                                   # header
-            first = f.readline().split(b",", 1)[0].decode()
-            f.seek(0, 2)
-            size = f.tell()
-            f.seek(max(0, size - 512))
-            last = f.read().splitlines()[-1].split(b",", 1)[0].decode()
-        return first[:10] or None, last[:10] or None
-    except (OSError, IndexError):
-        return None, None
+def fetch_locations() -> pd.DataFrame:
+    """WatsonC's location table from its API: every location with a terrain
+    level joined with its non-calculated water-level series -- the table
+    ``watsonc_locations.csv`` holds (``WatsonCAPI.fetch_locations``)."""
+    from gwl_data.denmark_static_features import WatsonCAPI
+
+    api = WatsonCAPI()
+    locs = api.get_all_locations()
+    locs = locs[~locs["terrainlevel"].isna()]
+    ts = api.get_all_waterlevel_timeseries()
+    df = locs.join(ts.set_index("loc_id"), on="loc_id", how="inner")
+    df = df[~df["is_calculated"].astype(bool)].reset_index(drop=True)
+    return df.drop(columns=[c for c in df.columns if df[c].map(type).eq(dict).any()
+                            or df[c].map(type).eq(list).any()])
 
 
-@lru_cache(maxsize=1)
-def well_catalog() -> pd.DataFrame:
-    """The candidates, indexed by ts_id ('DK_<id>'). Cached per process: it
-    only changes when the metadata files do."""
+def primary_model(cfg: dict) -> str | None:
+    """The first configured model (bundle or run folder): its static table
+    decides which wells can be added at all."""
+    models = cfg.get("models") or []
+    return (models[0].get("model") or models[0].get("run_dir")) if models else None
+
+
+def well_catalog(store, cfg: dict) -> pd.DataFrame:
+    """The candidates, indexed by ts_id ('DK_<id>'); empty until the store
+    holds the locations. Cached until the locations or the model change."""
+    from pathlib import Path
+
+    model = primary_model(cfg)
+    mtime = Path(model).stat().st_mtime if model and Path(model).exists() else None
+    return _catalog(str(store.path), store.meta("locations_fetched"), model, mtime)
+
+
+@lru_cache(maxsize=2)
+def _catalog(db: str, _fetched, model: str | None, _mtime) -> pd.DataFrame:
+    from civica_forecasting.bundle import static_table, trained_wells
+    from civica_forecasting.store import Store
     from gwl_data.station_filter import filter_groundwater_locations
 
-    loc = pd.read_csv(LOCATIONS_CSV, index_col=0)
+    loc = Store(db).locations()
+    if loc.empty or model is None:
+        return pd.DataFrame(columns=["lon", "lat", "dgu", "intake", "name", "description",
+                                     "terrain", "in_training", "dgu_from_name", "label",
+                                     "site"], index=pd.Index([], name="ts_id"))
     gw = filter_groundwater_locations(loc, verbose=False)
-    static = pd.read_csv(STATIC_CSV, index_col=0)
-    have_static = set(static.ts_id.astype(int))
-    gw = gw[gw.ts_id.astype(int).isin(have_static)].drop_duplicates("ts_id")
+    have_static = set(static_table(model).index)
+    gw = gw.assign(_id="DK_" + gw.ts_id.astype(int).astype(str))
+    gw = gw[gw._id.isin(have_static)].drop_duplicates("ts_id")
 
     ids = "DK_" + gw.ts_id.astype(int).astype(str)
     cat = pd.DataFrame({
@@ -99,13 +123,7 @@ def well_catalog() -> pd.DataFrame:
         "description": gw.description.fillna("").astype(str).to_numpy(),
         "terrain": surveyed_terrain(gw.terrainlevel).to_numpy(),
     }, index=pd.Index(ids.to_numpy(dtype=object), name="ts_id"))
-    spans = {w: _span(ARCHIVE / f"{w}.csv") for w in cat.index}
-    cat["archive_start"] = [spans[w][0] for w in cat.index]
-    cat["archive_end"] = [spans[w][1] for w in cat.index]
-    start = pd.to_datetime(cat.archive_start, errors="coerce")
-    end = pd.to_datetime(cat.archive_end, errors="coerce")
-    cat["archive_years"] = ((end - start).dt.days / 365.25).round(1)
-    training = {p.stem for p in TRAINING.glob("DK_*.csv")}
+    training = trained_wells(model)
     cat["in_training"] = [w in training for w in cat.index]
     # 36 'Grundvand' locations have no boreholeno but their name is (or
     # contains) a DGU number, e.g. '69.1771', 'Langeskov B1 DGU 146.5359'
@@ -116,6 +134,34 @@ def well_catalog() -> pd.DataFrame:
                     for d, i, f in zip(cat.dgu, cat.intake, cat.dgu_from_name, strict=True)]
     cat["site"] = [_site(n, d) for n, d in zip(cat.name, cat.dgu, strict=True)]
     return cat.sort_index()
+
+
+def fetch_spans(ids, threads: int = 4) -> pd.DataFrame:
+    """Per well the first and last month with data at WatsonC and how many
+    months have any (index ts_id; columns first, last, months). A well whose
+    request fails is left out, so it is asked again next time."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from gwl_data.denmark_static_features import WatsonCAPI
+
+    def one(w: str) -> dict | None:
+        try:
+            months = WatsonCAPI().get_gwl_months(int(w[3:]))
+        except Exception:  # noqa: BLE001 - one well's failure must not stop the rest
+            return None
+        return {"ts_id": w, "first": months[0] if months else None,
+                "last": months[-1] if months else None, "months": len(months)}
+
+    with ThreadPoolExecutor(threads) as ex:
+        rows = [r for r in ex.map(one, list(ids)) if r is not None]
+    return pd.DataFrame(rows, columns=["ts_id", "first", "last", "months"]).set_index("ts_id")
+
+
+def with_spans(cat: pd.DataFrame, spans: pd.DataFrame) -> pd.DataFrame:
+    """The catalog with the stored record spans (``Store.well_spans``):
+    ``first`` / ``last`` month with data, ``months`` with any; NaN where
+    not checked yet."""
+    return cat.join(spans[["first", "last", "months"]], how="left")
 
 
 DGU_IN_NAME = r"(?<![\d.])(\d{1,3}\.\d{2,5}[A-Z]?)(?![\d.])"
@@ -129,11 +175,11 @@ def _site(name: str, dgu: str) -> str:
     return "" if re.fullmatch(r"(dgu)?\s*\d*", s, re.IGNORECASE) else s
 
 
-def find(query: str) -> list[str]:
-    """ts_ids matching a DK id ('35163', 'DK_35163') or a DGU number
-    ('137.2231', optionally with the screen: '145.2424 3' / '145.2424/3')."""
+def find(query: str, cat: pd.DataFrame) -> list[str]:
+    """ts_ids of the catalog *cat* matching a DK id ('35163', 'DK_35163') or a
+    DGU number ('137.2231', optionally with the screen: '145.2424 3' /
+    '145.2424/3')."""
     q = query.strip()
-    cat = well_catalog()
     if not q:
         return []
     ts = q if q.upper().startswith("DK_") else f"DK_{q}"

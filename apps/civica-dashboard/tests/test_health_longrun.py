@@ -154,14 +154,36 @@ def test_observed_history_changes_only_at_month_ends():
         observed_history(gwl[:"2026-04-01"], cutoff))
 
 
-def test_terrain_placeholder_is_no_terrain():
+def _locations(store):
+    """A minimal WatsonC location table: two groundwater series, one stream."""
+    store.put_locations(pd.DataFrame({
+        "ts_id": [3055, 35163, 9], "loc_name": ["135.2791", "137.2235", "Omme Å"],
+        "boreholeno": ["135.2791", "137.2235", None], "prefix": ["indtag1", "1", None],
+        "description": ["", "", ""], "loctypename": ["DGU boring", "DGU boring", "Vandløb"],
+        "parameter": ["Vandstand"] * 3, "unit": ["m (DVR 90)"] * 3,
+        "tstype_name": ["Vandstand"] * 3, "terrainlevel": [0.0, 10.319, 5.0],
+        "lon": [9.84, 10.42, 9.0], "lat": [55.47, 55.41, 56.0], "is_calculated": [False] * 3}))
+
+
+def test_terrain_placeholder_is_no_terrain(store):
     from civica_forecasting.catalog import surveyed_terrain
     from civica_forecasting.service import terrain_levels
 
     got = surveyed_terrain(pd.Series([0.0, -0.67, 12.3, np.nan]))
     assert got.isna().tolist() == [True, False, False, True]
-    t = terrain_levels(["DK_3055", "DK_35163"])        # 0.0 in watsonc_locations.csv
+    assert terrain_levels(store, ["DK_35163"]) == {}            # no locations yet
+    _locations(store)
+    t = terrain_levels(store, ["DK_3055", "DK_35163"])         # DK_3055: the 0.0 placeholder
     assert "DK_3055" not in t and t["DK_35163"] == pytest.approx(10.319)
+
+
+def test_groundwater_filter_reads_the_stored_locations(store):
+    from civica_forecasting.service import groundwater_ts_ids
+
+    with pytest.raises(RuntimeError):
+        groundwater_ts_ids(store)                               # nothing unverified gets in
+    _locations(store)
+    assert groundwater_ts_ids(store) == {"DK_3055", "DK_35163"}   # not the stream
 
 
 def test_every_callback_id_is_in_the_layout(store):
@@ -179,3 +201,33 @@ def test_every_callback_id_is_in_the_layout(store):
     ids |= {part.rsplit(".", 1)[0] for key in app.callback_map
             for part in key.strip(".").split("...") if not part.startswith("{")}
     assert {i for i in ids if f'"id": "{i}"' not in layout} == set()
+
+
+def test_spans_round_trip_and_record_text(store):
+    from civica_forecasting.catalog import with_spans
+    from civica_forecasting.dashboard import _record
+
+    spans = pd.DataFrame({"first": ["2014-01", None], "last": ["2026-10", None],
+                          "months": [142, 0]}, index=pd.Index(["DK_1", "DK_2"], name="ts_id"))
+    store.put_spans(spans)
+    got = store.well_spans()
+    assert got.loc["DK_1", "months"] == 142 and got.checked.notna().all()
+    cat = with_spans(pd.DataFrame(index=pd.Index(["DK_1", "DK_2", "DK_3"], name="ts_id")), got)
+    assert _record(cat.loc["DK_1"]) == "data 2014-01 – 2026-10 (142 months with data)"
+    assert _record(cat.loc["DK_2"]) == "no data at WatsonC"
+    assert _record(cat.loc["DK_3"]) == "record not checked yet"
+
+
+def test_watchdog_exits_on_a_hanging_refresh(store, monkeypatch):
+    import threading
+    import time
+
+    from civica_forecasting import service
+
+    exits = []
+    monkeypatch.setattr(service.os, "_exit", lambda code: exits.append(code))
+    stop = threading.Event()
+    monkeypatch.setattr(stop, "wait", lambda timeout: bool(exits))   # no 30 s sleeps
+    service._watchdog(store, {"t": time.monotonic() - 120}, 60, stop)
+    assert exits == [3]
+    assert store.recent_log(1).message.iloc[0].startswith("no end after 1 min")

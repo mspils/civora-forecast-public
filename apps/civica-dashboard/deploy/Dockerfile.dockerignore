@@ -1,0 +1,15 @@
+# Read by BuildKit for deploy/Dockerfile only (the build context is the whole
+# repository): send the code, never the data, logs or environments.
+*
+!pyproject.toml
+!uv.lock
+!packages/*/pyproject.toml
+!packages/*/README.md
+!packages/*/src
+!packages/*/configs
+!apps/*/pyproject.toml
+!apps/*/README.md
+!apps/*/src
+!apps/*/configs
+**/__pycache__
+**/.pytest_cache

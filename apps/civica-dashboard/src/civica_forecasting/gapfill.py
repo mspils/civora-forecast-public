@@ -39,10 +39,10 @@ import json
 import urllib.parse
 import urllib.request
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import pandas as pd
-
 from gwl_data import paths
 
 CACHE = paths.DK_ROOT / "gapfill"
@@ -111,16 +111,23 @@ def _dmi_cell(lat: float, lon: float, end: pd.Timestamp) -> pd.DataFrame:
     start = (pd.Timestamp(DMI_START) if have.empty
              else have.index.max() - pd.Timedelta(days=30))
     bbox = f"{lon - 0.125},{lat - 0.125},{lon + 0.125},{lat + 0.125}"
-    rows = []
-    for param in DMI_PARAMS:
-        for a in pd.date_range(start, end, freq="YS").union([start]).sort_values():
-            b = min(pd.Timestamp(year=a.year + 1, month=1, day=1), end + pd.Timedelta(days=1))
-            q = urllib.parse.urlencode({
-                "parameterId": param, "timeResolution": "day", "limit": 300000, "bbox": bbox,
-                "datetime": f"{a:%Y-%m-%d}T00:00:00Z/{b:%Y-%m-%d}T00:00:00Z"})
-            with urllib.request.urlopen(DMI_URL + q, timeout=300) as r:
-                feats = json.load(r).get("features", [])
-            rows += [(param, f["properties"]["from"][:10], f["properties"]["value"]) for f in feats]
+
+    def fetch(job) -> list[tuple]:
+        param, a = job
+        b = min(pd.Timestamp(year=a.year + 1, month=1, day=1), end + pd.Timedelta(days=1))
+        q = urllib.parse.urlencode({
+            "parameterId": param, "timeResolution": "day", "limit": 300000, "bbox": bbox,
+            "datetime": f"{a:%Y-%m-%d}T00:00:00Z/{b:%Y-%m-%d}T00:00:00Z"})
+        with urllib.request.urlopen(DMI_URL + q, timeout=300) as r:
+            feats = json.load(r).get("features", [])
+        return [(param, f["properties"]["from"][:10], f["properties"]["value"]) for f in feats]
+
+    # one request per parameter and year; a new cell's history since DMI_START
+    # is ~60 of them, ~6 min one after another, so several at once
+    years = pd.date_range(start, end, freq="YS").union([start]).sort_values()
+    with ThreadPoolExecutor(8) as ex:
+        rows = [r for part in ex.map(fetch, [(p, a) for p in DMI_PARAMS for a in years])
+                for r in part]
     new = pd.DataFrame(rows, columns=["param", "date", "value"])
     if not new.empty:
         new = new.groupby(["date", "param"])["value"].mean().unstack("param")

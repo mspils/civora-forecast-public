@@ -13,6 +13,7 @@ wells: [DK_35163, DK_35196, DK_35229, DK_35230, DK_35262, DK_26493, DK_26487, DK
 # log entry, so this can point at a training that is still running.
 models:
   - name: w12p8_precip
+    # a run folder, or its bundle (model: w12p8_precip.zip, see bundle.py)
     run_dir: logs/civica_forecasting/combined_w12p8/forecast_precip/combined/lightning_logs/version_0
 
 refresh_hours: 6          # ENS 00z is complete ~08 UTC, WatsonC and ERA5 update daily
@@ -22,6 +23,9 @@ gwl_overlap_days: 30      # re-fetch this much before the last stored day (late 
 rain_history_days: 730    # observed rain kept in the store per cell
 gap_fill_days: 10         # see civica_forecasting/gapfill.py
 write_model_input_files: false   # true: also write dynamic_forecast/DK_<id>.csv (inspection only)
+spans_days: 7             # how often the candidate wells' record spans ("Add wells") are re-checked
+max_refresh_minutes: 90   # the service exits when a refresh takes longer (a hung download);
+                          # its supervisor (Docker) starts it again
 
 # Expected long-run distributions from gwl-dist (`python -m civica report`),
 # shown for the wells they cover (civica_forecasting/longrun.py). null: the

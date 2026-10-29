@@ -1,0 +1,44 @@
+# Two containers from one image, sharing the data folder on the host:
+#   service    fetches the data and runs the models (civica-service); exits
+#              when a refresh hangs, and Docker starts it again
+#   dashboard  the web page (civica-dashboard); reads the same SQLite store
+#
+# From the repository root:
+#   docker compose -f apps/civica-dashboard/deploy/compose.yaml up -d --build
+# Settings: .env next to this file (see env.example).
+name: gwl
+
+x-common: &common
+  image: civica-dashboard:latest
+  volumes:
+    - ${GWL_DATA:-/srv/gwl}:/srv/gwl
+  env_file:
+    - path: .env
+      required: false
+  user: "${GWL_UID:-1000}:${GWL_GID:-1000}"
+  restart: unless-stopped
+
+services:
+  service:
+    <<: *common
+    build:
+      context: ../../..
+      dockerfile: apps/civica-dashboard/deploy/Dockerfile
+    command: ["civica-service", "--config", "/srv/gwl/service.yaml"]
+    healthcheck:
+      # unhealthy while any refresh step, the alert check or the forecast is stale
+      test: ["CMD", "civica-health", "--config", "/srv/gwl/service.yaml"]
+      interval: 15m
+      timeout: 2m
+      start_period: 30m
+
+  dashboard:
+    <<: *common
+    command: ["civica-dashboard", "--config", "/srv/gwl/service.yaml",
+              "--host", "0.0.0.0", "--port", "8050"]
+    # Only on the server itself by default: the page has no login. Reach it
+    # through an SSH tunnel or a reverse proxy with authentication.
+    ports:
+      - "${GWL_BIND:-127.0.0.1}:${GWL_PORT:-8050}:8050"
+    depends_on:
+      - service

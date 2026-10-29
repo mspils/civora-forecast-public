@@ -149,10 +149,9 @@ def evaluate(now_: pd.DataFrame, state: pd.DataFrame, acfg: dict,
     return events, new_state
 
 
-def compose(events: list[dict], now_: pd.DataFrame, acfg: dict) -> EmailMessage:
-    from civica_forecasting.catalog import well_catalog
-
-    cat = well_catalog()
+def compose(events: list[dict], now_: pd.DataFrame, acfg: dict,
+            cat: pd.DataFrame | None = None) -> EmailMessage:
+    cat = cat if cat is not None else pd.DataFrame(columns=["label"])
     name = lambda w: f"{w} · {cat.at[w, 'label']}" if w in cat.index else w
     level = lambda s: LEVELS[s][0]
     worst = max(events, key=lambda e: (e["event"] != "all clear", e["severity"]))
@@ -210,6 +209,7 @@ def send(msg: EmailMessage, mail: dict) -> bool:
 
 def check(cfg: dict, store: Store | None = None, fetch: bool = True, say=print) -> str:
     """One check: optionally fetch the new GWL, classify, mail the events."""
+    from civica_forecasting.catalog import well_catalog
     from civica_forecasting.service import fetch_gwl
 
     acfg = alert_config(cfg)
@@ -234,7 +234,7 @@ def check(cfg: dict, store: Store | None = None, fetch: bool = True, say=print) 
         if not events:
             store.set_alert_state(state)
             return f"{len(now_)} wells, no events"
-        msg = compose(events, now_, acfg)
+        msg = compose(events, now_, acfg, well_catalog(store, cfg))
         try:
             sent = send(msg, acfg["mail"])
         except Exception as e:  # noqa: BLE001 - keep the state, retry next check

@@ -17,3 +17,4 @@ studies/poster/figures/
 
 # separate repo, to be moved out of this tree
 idaflex-forecast/
+deploy-out/

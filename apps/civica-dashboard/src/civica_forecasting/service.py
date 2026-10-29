@@ -37,6 +37,7 @@ fetch only the GWL, every ``alerts.check_hours``.
 from __future__ import annotations
 
 import argparse
+import os
 import threading
 import time
 import traceback
@@ -47,7 +48,6 @@ import pandas as pd
 import yaml
 
 from civica_forecasting.store import DEFAULT_DB, Store
-from gwl_data import paths
 
 #: This app's folder: src/civica_forecasting/../..
 APP_ROOT = Path(__file__).resolve().parents[2]
@@ -65,68 +65,102 @@ def load_config(path: Path | str = DEFAULT_CONFIG) -> dict:
     cfg.setdefault("rain_history_days", 730)
     cfg.setdefault("gap_fill_days", 10)
     cfg.setdefault("write_model_input_files", False)
+    cfg.setdefault("spans_days", 7)
+    cfg.setdefault("max_refresh_minutes", 90)
     return cfg
 
 
-LOCATIONS_CSV = paths.DK_LOCATIONS_CSV
+def model_path(model: dict) -> str:
+    """A configured model's bundle (.zip) or run folder."""
+    return model.get("model") or model["run_dir"]
 
 
-def groundwater_ts_ids() -> set[str]:
-    """DK_<ts_id> of every WatsonC series that is a datum-referenced
-    groundwater level (``station_filter``: borehole location type, 'Vandstand'
-    parameter, DVR90 unit) -- the same positive list the training data was
-    built with. Raises if the list cannot be read: nothing unverified gets in."""
-    from gwl_data.station_filter import allowed_ts_ids
+def _groundwater(store: Store) -> pd.DataFrame:
+    """The store's WatsonC locations on the groundwater positive list
+    (``station_filter``: borehole location type, 'Vandstand', DVR90) -- the
+    list the training data was built with -- indexed DK_<ts_id>. Raises if
+    the locations were never fetched: nothing unverified gets in."""
+    from gwl_data.station_filter import filter_groundwater_locations
 
-    ok = allowed_ts_ids(LOCATIONS_CSV, verbose=False)
-    if ok is None:
-        raise RuntimeError(f"cannot check station types: {LOCATIONS_CSV} missing or without ts_id")
-    return {f"DK_{i}" for i in ok}
+    loc = store.locations()
+    if loc.empty:
+        raise RuntimeError("no WatsonC locations in the store yet (fetched at the next refresh)")
+    gw = filter_groundwater_locations(loc, verbose=False).drop_duplicates("ts_id")
+    return gw.set_index(pd.Index("DK_" + gw.ts_id.astype(int).astype(str), name="ts_id"))
 
 
-def add_wells(store: Store, ids: list[str]) -> list[str]:
+def groundwater_ts_ids(store: Store) -> set[str]:
+    return set(_groundwater(store).index)
+
+
+def add_wells(store: Store, ids: list[str], cfg: dict) -> list[str]:
     """Register wells (DK_<id> or bare ids) with their location and ERA5 cell.
     Returns the ids added; raises for series that are not groundwater levels
-    (streams, lakes, ...) and for wells without static features."""
-    from civica_forecasting.update import locations, normalise_ids
+    (streams, lakes, ...) and for wells the model has no static features for."""
+    from civica_forecasting.bundle import static_table
+    from civica_forecasting.catalog import primary_model
+    from civica_forecasting.update import normalise_ids
 
     ids = normalise_ids(ids)
-    not_gw = sorted(set(ids) - groundwater_ts_ids())
+    gw = _groundwater(store)
+    not_gw = sorted(set(ids) - set(gw.index))
     if not_gw:
         raise ValueError(f"{not_gw} are not groundwater-level series (station_filter: "
                          "borehole, 'Vandstand', DVR90) - not added.")
-    locs = locations(ids)                      # SystemExit if a well has no static row
+    model = primary_model(cfg)
+    no_static = sorted(set(ids) - set(static_table(model).index)) if model else []
+    if no_static:
+        raise ValueError(f"{no_static} have no static features in the model ({model}), "
+                         "so they cannot be forecast - not added.")
+    locs = gw.loc[ids, ["lon", "lat"]].astype(float)
     step = 0.25                                 # ERA5 grid
     locs["cell_lat"] = (locs.lat / step).round() * step
     locs["cell_lon"] = (locs.lon / step).round() * step
     store.add_wells(locs)
-    store.set_terrain(terrain_levels(ids))
+    store.set_terrain(terrain_levels(store, ids))
     return ids
 
 
-def terrain_levels(ids) -> dict[str, float]:
+def terrain_levels(store: Store, ids) -> dict[str, float]:
     """WatsonC's surveyed terrain level (m DVR90, the GWL datum) per well;
     wells without a survey (no value, or the 0.0 placeholder) are left out."""
     from civica_forecasting.catalog import surveyed_terrain
 
-    loc = pd.read_csv(LOCATIONS_CSV, usecols=["ts_id", "terrainlevel"])
-    loc = loc.assign(terrainlevel=surveyed_terrain(loc.terrainlevel)).dropna()
+    loc = store.locations()
+    if loc.empty:
+        return {}
+    loc = loc.assign(terrainlevel=surveyed_terrain(loc.terrainlevel))[["ts_id", "terrainlevel"]]
+    loc = loc.dropna()
     t = dict(zip("DK_" + loc.ts_id.astype(int).astype(str), loc.terrainlevel, strict=True))
     return {w: t[w] for w in ids if w in t}
 
 
-# ERA5T (the newest ~2-3 months) is replaced by final ERA5 later; stored rain
-# is re-written this many days back on every refresh.
+# ERA5T (the newest ~2-3 months) is replaced by final ERA5 later; stored ERA5
+# and rain are re-written this many days back on every refresh.
 REVISE_DAYS = 100
 
 
-def cell_weather(era5: dict, cell: tuple[float, float]) -> pd.DataFrame:
-    """``era5_frame`` of one ERA5 cell. From the Zarr store (``era5_zarr``)
-    the full 17-variable history of a cell reads in ~0.1 s (4 s from the
-    netcdf files), so no per-cell cache is kept."""
-    from gwl_data.extract_era5_to_stations import era5_frame
+def topup_era5(store: Store, today: pd.Timestamp) -> str:
+    """Bring the store's ERA5 up to ARCO for every cell it holds: the monthly
+    files from the last REVISE_DAYS on (``era5_arco``, kept in the cache
+    folder ``era5_dk_monthly/``; a no-op when nothing new is published), then
+    those days of every cell rewritten in the store."""
+    from gwl_data.era5_arco import MONTHLY_DIR, download_era5_arco
+    from gwl_data.extract_era5_to_stations import era5_frame, load_era5
 
-    return era5_frame(era5, cell[1], cell[0])
+    end = store.era5_end()
+    if end is None:
+        return "no ERA5 in the store: seed it first (python -m civica_forecasting.seed)"
+    since = end - pd.Timedelta(days=REVISE_DAYS)
+    written = download_era5_arco(since, today)
+    era5 = load_era5(MONTHLY_DIR, since=since)
+    if not era5:
+        return f"{len(written)} monthly file(s) written; nothing to add"
+    cells = store.era5_cells()
+    for lat, lon in cells:
+        store.put_era5((lat, lon), era5_frame(era5, lon, lat, start=since))
+    return (f"{len(written)} monthly file(s) written; {len(cells)} cells now to "
+            f"{store.era5_end().date()}")
 
 
 def refetch_gwl(store: Store) -> None:
@@ -195,10 +229,22 @@ def fetch_gwl(store: Store, wells, overlap_days: int = 30) -> list[str]:
 
 def refresh(cfg: dict, store: Store | None = None, say=print) -> None:
     store = store or Store(cfg["db"])
+    # 0. WatsonC's location table (types, coordinates, terrain): weekly
+    with _Step(store, "locations", say) as s:
+        fetched = store.meta("locations_fetched")
+        if (fetched is None or pd.Timestamp(fetched)
+                < pd.Timestamp.now("UTC") - pd.Timedelta(days=cfg["spans_days"])):
+            from civica_forecasting.catalog import fetch_locations
+
+            loc = fetch_locations()
+            store.put_locations(loc)
+            s.done(f"{len(loc)} water-level series fetched from WatsonC")
+        else:
+            s.done(f"up to date (fetched {fetched})")
     wells = store.wells()
     # Only groundwater-level series, however a well got into the store.
     try:
-        gw = groundwater_ts_ids()
+        gw = groundwater_ts_ids(store)
     except RuntimeError as e:
         store.log("refresh", False, str(e))
         return
@@ -213,7 +259,7 @@ def refresh(cfg: dict, store: Store | None = None, say=print) -> None:
     # placeholder before it was recognised as one (cleared to NULL)
     missing_terrain = list(wells.index[wells.terrain.isna() | (wells.terrain == 0.0)])
     if missing_terrain:
-        found = terrain_levels(missing_terrain)
+        found = terrain_levels(store, missing_terrain)
         store.set_terrain({w: found.get(w) for w in missing_terrain})
         wells = store.wells().loc[wells.index]
     today = pd.Timestamp.now().normalize()
@@ -229,43 +275,27 @@ def refresh(cfg: dict, store: Store | None = None, say=print) -> None:
 
         s.done(import_files(store, cfg))
 
-    # 2. ERA5 top-up ---------------------------------------------------------------
+    # 2. ERA5 top-up into the store ------------------------------------------------
     with _Step(store, "era5", say) as s:
-        from civica_forecasting.update import cds_covered_until
-        from gwl_data.era5_arco import download_era5_arco
+        s.done(topup_era5(store, today))
 
-        covered = cds_covered_until()
-        start = covered + pd.Timedelta(days=1) if covered is not None else pd.Timestamp("2005-01-01")
-        written = download_era5_arco(start, today)
-        s.done(f"{len(written)} monthly file(s) written")
-
-    # the Zarr copy every weather read below uses (built on first use)
-    with _Step(store, "era5 zarr", say) as s:
-        from gwl_data.era5_zarr import sync
-
-        s.done(sync())
-
-    from gwl_data.era5_zarr import open_era5
-
-    era5 = open_era5()
     cells = sorted(set(zip(wells.cell_lat, wells.cell_lon, strict=True)))
-    weather: dict[tuple[float, float], pd.DataFrame] = {}
+    weather = {c: store.era5(c) for c in cells}           # ~0.1 s per cell
+    no_weather = sorted(c for c, f in weather.items() if f.empty)
 
-    # 3. model input: GWL (store) + weather (Zarr) + gap fill, per well, in memory
+    # 3. model input: GWL + ERA5 (both from the store) + gap fill, per well, in memory
     model_input: dict[str, pd.DataFrame] = {}
     with _Step(store, "model input", say) as s:
         from civica_forecasting.update import DYN_OUT, join
 
-        for cell in cells:
-            weather[cell] = cell_weather(era5, cell)
         ends, filled = set(), []
         for w, r in wells.iterrows():
             gwl = store.gwl(w)
-            if gwl.empty:
+            cell = (r.cell_lat, r.cell_lon)
+            if gwl.empty or weather[cell].empty:
                 continue
-            out, report = join(gwl, era5, r.lon, r.lat, max_gap=21,
-                               gap_fill=cfg["gap_fill_days"],
-                               weather=weather[(r.cell_lat, r.cell_lon)])
+            out, report = join(gwl, None, r.lon, r.lat, max_gap=21,
+                               gap_fill=cfg["gap_fill_days"], weather=weather[cell], cell=cell)
             if out.empty:
                 continue
             model_input[w] = out
@@ -277,15 +307,15 @@ def refresh(cfg: dict, store: Store | None = None, say=print) -> None:
                 out.to_csv(DYN_OUT / f"{w}.csv")
         s.done(f"{len(model_input)} well(s), ending {sorted(ends)}"
                + (f"; weather gap-filled: {', '.join(filled)}" if filled else "")
-               + (f"; also written to {DYN_OUT}/" if cfg["write_model_input_files"] else ""))
+               + (f"; also written to {DYN_OUT}/" if cfg["write_model_input_files"] else "")
+               + (f"; no ERA5 in the store for cell(s) {no_weather}" if no_weather else ""))
 
     # 4. rain -------------------------------------------------------------------------
     with _Step(store, "rain", say) as s:
         from civica_forecasting.gapfill import precip_estimate
 
-        for cell in cells:
-            frame = weather[cell] if cell in weather else cell_weather(era5, cell)
-            hist = frame["total_precipitation_sum"].dropna()
+        for cell in [c for c in cells if not weather[c].empty]:
+            hist = weather[cell]["total_precipitation_sum"].dropna()
             # Only what can have changed: the history once, then the last
             # REVISE_DAYS (ERA5T becoming final) and the estimate after it.
             last = store.last_rain_date(cell, "era5")
@@ -317,9 +347,9 @@ def refresh(cfg: dict, store: Store | None = None, say=print) -> None:
             from civica_forecasting.ens import ens_forecast, latest_run
             from civica_forecasting.load import load_forecaster
 
-            run_dir = Path(model["run_dir"])
-            if not (run_dir / "hparams.yaml").exists():
-                s.done(f"skipped: no trained run at {run_dir}")
+            source = Path(model_path(model))
+            if not (source.is_file() or (source / "hparams.yaml").exists()):
+                s.done(f"skipped: no model at {source}")
                 continue
             run = latest_run()
             todo = [w for w in wells.index
@@ -329,26 +359,60 @@ def refresh(cfg: dict, store: Store | None = None, say=print) -> None:
                 continue
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")   # short records: logged below instead
-                fc = load_forecaster(run_dir, todo, frames={w: model_input[w] for w in todo},
+                fc = load_forecaster(source, todo, frames={w: model_input[w] for w in todo},
                                      data_end="2100", device=model.get("device", "cpu"))
             if not fc.wells:
                 s.done(f"run {run.date()}: none of {todo} has {fc.model.args.seq_len} weeks yet")
                 continue
-            n = store.put_forecast(model["name"], ens_forecast(fc, run=run))
+            cell_of = {w: (float(wells.at[w, "cell_lat"]), float(wells.at[w, "cell_lon"]))
+                       for w in fc.wells}
+            n = store.put_forecast(model["name"], ens_forecast(
+                fc, run=run, cells=cell_of,
+                precip={c: weather[c]["total_precipitation_sum"] for c in set(cell_of.values())}))
             short = sorted(set(todo) - set(fc.wells))
             s.done(f"run {run.date()}: {len(fc.wells)} well(s), {n} rows"
                    + (f"; too short: {short}" if short else ""))
 
+    # 6. candidate wells' record spans ("Add wells"); weekly, ~1 min for all
+    with _Step(store, "spans", say) as s:
+        from civica_forecasting.catalog import fetch_spans, well_catalog
+
+        spans = store.well_spans()
+        old = pd.Timestamp.now("UTC") - pd.Timedelta(days=cfg["spans_days"])
+        todo = [w for w in well_catalog(store, cfg).index
+                if w not in spans.index or spans.at[w, "checked"] < old]
+        if todo:
+            got = fetch_spans(todo)
+            store.put_spans(got)
+            s.done(f"{len(got)}/{len(todo)} candidate wells checked at WatsonC")
+        else:
+            s.done(f"up to date ({len(spans)} wells)")
 
 #: How often the loop looks for a refresh requested in the store (dashboard).
 REQUEST_POLL_SECONDS = 20
 
 
-def run_forever(cfg: dict, stop: threading.Event | None = None, say=print) -> None:
+def _watchdog(store: Store, started: dict, limit_s: float, stop: threading.Event) -> None:
+    """Exit the process when one refresh runs longer than *limit_s*: a
+    download that hangs (gcsfs sets no timeouts) would otherwise stall the
+    loop forever while the dashboard keeps showing old data. The supervisor
+    (Docker's restart policy) starts the service again."""
+    while not stop.wait(timeout=30):
+        t0 = started.get("t")
+        if t0 is not None and time.monotonic() - t0 > limit_s:
+            store.log("refresh", False, f"no end after {limit_s / 60:.0f} min: exiting, "
+                                        "so the supervisor restarts the service")
+            os._exit(3)
+
+
+def run_forever(cfg: dict, stop: threading.Event | None = None, say=print,
+                watchdog: bool = False) -> None:
     """Refresh now, then every ``refresh_hours`` and whenever a refresh is
     requested in the store ("refresh now" or a well added in the dashboard,
     which may run in another process). The alert checks (``alerts.py``,
-    every ``alerts.check_hours``) run in a thread of their own."""
+    every ``alerts.check_hours``) run in a thread of their own. *watchdog*
+    (the standalone service only, it ends the process): exit when a refresh
+    takes longer than ``max_refresh_minutes``."""
     from civica_forecasting.alerts import alert_config, run_notifier
 
     stop = stop or threading.Event()
@@ -356,12 +420,18 @@ def run_forever(cfg: dict, stop: threading.Event | None = None, say=print) -> No
     if alert_config(cfg)["check_hours"]:
         threading.Thread(target=run_notifier, args=(cfg, stop, say), daemon=True,
                          name="alerts").start()
+    started: dict = {}
+    if watchdog:
+        threading.Thread(target=_watchdog, daemon=True, name="watchdog",
+                         args=(store, started, cfg["max_refresh_minutes"] * 60, stop)).start()
     store.take_refresh_requests()               # this refresh covers whatever is pending
     while not stop.is_set():
+        started["t"] = time.monotonic()
         try:
             refresh(cfg, store, say)
         except Exception:
             store.log("refresh", False, traceback.format_exc()[-2000:])
+        started["t"] = None
         due = time.monotonic() + cfg["refresh_hours"] * 3600
         while not stop.wait(timeout=REQUEST_POLL_SECONDS):
             if time.monotonic() >= due:
@@ -386,13 +456,17 @@ def main(argv=None) -> None:
     known = set(store.wells(active_only=False).index)
     new = [w for w in cfg["wells"] + a.add if (w if w.startswith("DK_") else f"DK_{w}") not in known]
     if new:
-        print("adding", add_wells(store, new))
+        if store.locations().empty:            # a fresh store: types and coordinates first
+            from civica_forecasting.catalog import fetch_locations
+
+            store.put_locations(fetch_locations())
+        print("adding", add_wells(store, new, cfg))
     if a.refetch_gwl:
         refetch_gwl(store)
     if a.once:
         refresh(cfg, store)
     else:
-        run_forever(cfg)
+        run_forever(cfg, watchdog=True)
 
 
 if __name__ == "__main__":

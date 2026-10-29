@@ -33,7 +33,7 @@ from civica_forecasting.store import Store
 
 #: The steps of one refresh, in order (``service.refresh``); plus one
 #: ``forecast <name>`` per configured model.
-REFRESH_STEPS = ("gwl", "era5", "era5 zarr", "model input", "rain", "ens")
+REFRESH_STEPS = ("locations", "gwl", "era5", "model input", "rain", "ens")
 FORECAST_MAX_AGE_DAYS = 2
 
 
