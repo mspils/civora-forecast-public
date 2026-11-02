@@ -29,6 +29,11 @@ RUN uv export --frozen --package civica-dashboard --no-dev --no-hashes --no-edit
 
 
 FROM python:3.13-slim-bookworm
+# libexpat1: rasterio's bundled GDAL links the system's (the only system
+# library the wheels need that the slim image lacks; numba's optional tbb /
+# omp thread pools also miss theirs and fall back to its own)
+RUN apt-get update && apt-get install -y --no-install-recommends libexpat1 \
+    && rm -rf /var/lib/apt/lists/*
 COPY --from=build /opt/venv /opt/venv
 ENV PATH=/opt/venv/bin:$PATH PYTHONUNBUFFERED=1 HOME=/tmp MPLCONFIGDIR=/tmp/matplotlib \
     GEMS_DATA_ROOT=/srv/gwl/cache GEMS_LOGS_ROOT=/srv/gwl/cache/logs \
