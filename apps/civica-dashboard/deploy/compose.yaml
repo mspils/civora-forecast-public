@@ -10,6 +10,13 @@ name: gwl
 
 x-common: &common
   image: civica-dashboard:latest
+  # Both services carry the build: with it on one only, compose tries to pull
+  # the image for the other from Docker Hub (where it does not exist) while
+  # the first is still building. The second build is a cache hit.
+  build:
+    context: ../../..
+    dockerfile: apps/civica-dashboard/deploy/Dockerfile
+  pull_policy: build
   volumes:
     - ${GWL_DATA:-/srv/gwl}:/srv/gwl
   env_file:
@@ -21,9 +28,6 @@ x-common: &common
 services:
   service:
     <<: *common
-    build:
-      context: ../../..
-      dockerfile: apps/civica-dashboard/deploy/Dockerfile
     command: ["civica-service", "--config", "/srv/gwl/service.yaml"]
     healthcheck:
       # unhealthy while any refresh step, the alert check or the forecast is stale

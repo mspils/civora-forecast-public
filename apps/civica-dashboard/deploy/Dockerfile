@@ -31,7 +31,11 @@ RUN uv export --frozen --package civica-dashboard --no-dev --no-hashes --no-edit
 FROM python:3.13-slim-bookworm
 COPY --from=build /opt/venv /opt/venv
 ENV PATH=/opt/venv/bin:$PATH PYTHONUNBUFFERED=1 HOME=/tmp MPLCONFIGDIR=/tmp/matplotlib \
-    GEMS_DATA_ROOT=/srv/gwl/cache GEMS_LOGS_ROOT=/srv/gwl/cache/logs
+    GEMS_DATA_ROOT=/srv/gwl/cache GEMS_LOGS_ROOT=/srv/gwl/cache/logs \
+    USER=gwl LOGNAME=gwl TORCHINDUCTOR_CACHE_DIR=/tmp/torchinductor
+# The containers run as the data folder's owner (GWL_UID), a uid the image has
+# no user entry for: getpass.getuser() -- which torch calls on import to name
+# its cache folder -- then needs USER / LOGNAME, or it raises.
 # The data folder is mounted here: gwl.sqlite, the model bundle, service.yaml
 # (``python -m civica_forecasting.package`` writes them; the config's paths are
 # relative to this folder) and cache/, where the service keeps what it can
